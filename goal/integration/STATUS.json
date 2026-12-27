@@ -1,0 +1,447 @@
+{
+  "item": "job51-e2-integrate/acceptance",
+  "base": "54919be5f0feaeca257144514eeebfe52ffbc13f",
+  "tree": "14685a24efa1da9915b5ae38a468252ab31391b0",
+  "inputTrunk": "0243d7da4a4337ae8b16bcdf15bb4ead736fd68f",
+  "inputTree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+  "inputs": "Cloned khaed1/Tessera under test/scratch, verified both IDs and detached at the base. Input trunk was empty. No overlay, STATUS.json or pre-review findings were available. Implemented the missing integration directly against the verified base. Copied only changed in-scope files.",
+  "changedFiles": [
+    "schemas/intake-disposition-record.v2.schema.json",
+    "scripts/test-postgres.mjs",
+    "src/contracts/canonical/intake.ts",
+    "src/contracts/canonical/manifest-limits.ts",
+    "src/contracts/canonical/record-set.ts",
+    "src/intake/input.ts",
+    "src/intake/inspection.ts",
+    "src/intake/policy.ts",
+    "src/intake/ports.ts",
+    "src/intake/process-protocol.ts",
+    "src/intake/projection.ts",
+    "src/intake/publication.ts",
+    "src/intake/safetensors.ts",
+    "src/intake/service.ts",
+    "src/persistence/contracts.ts",
+    "src/persistence/discovery.ts",
+    "src/persistence/export.ts",
+    "src/persistence/intake-state.ts",
+    "src/persistence/manifest-parts.ts",
+    "src/persistence/operations.ts",
+    "src/persistence/references.ts",
+    "src/persistence/validation.ts",
+    "test/intake-child.test.mjs",
+    "test/intake-inspection.test.mjs",
+    "test/intake-large.test.mjs",
+    "test/intake-limits.test.mjs",
+    "test/intake-private.test.mjs",
+    "test/intake-projection.test.mjs",
+    "test/intake-session.test.mjs",
+    "goal/integration/STATUS.json",
+    "artifacts/goal/batches/job51-e2-integrate/items/acceptance/result.json"
+  ],
+  "implementation": [
+    "projectIntake retains the v1 tuple for small results. Multipart projections add continuations after the primary manifest. Each part is a v1 intake-observed package-manifest with its own subject and revision, common source, and consecutive global file-N keys.",
+    "Closed intake-disposition v2 adds partRevisionIds (2..3800 unique ordered revision URNs including the first manifest pin) and partsDigest (SHA-256 of JCS array of lowercase hex SHA-256 digests of the JCS parts). Schema and cross-record checks reject bad pins, gaps and reorderings. V1 remains readable.",
+    "Fenced publication uses one Job 3 create per part with the source in the first, followed by Findings and disposition last, all inside one store transaction. Intermediate failures roll back every prefix. The sole uncertain COMMIT is resolved by reauthorization, settled claim digest and verification of final and part ledger effects. No public orphan or extra commit phase.",
+    "Public discover on v2 disposition rows returns manifestParts in pin order. CLI inspect uses that path. Archive read verifies pins and digest for export/import. Memory progress and checkpoint maps copy one SHA-256 prefix bucket on each write.",
+    "Child inspection borrows a seekable view of the same pinned directory file during hashing. ZIP and opcode readers inspect .pt/.pth/.ckpt/.bin, drain stored and deflated members, account inner limits, and report member-tagged findings on the outer file. No unpickling. Missing, invalid, nested, truncated or budget-limited coverage stays incomplete.",
+    "New live suite checks every name, length and SHA-256 for 10,000 distinct 4097-byte opaque files under default limits, replay after removing input, conflict, discovery, CLI inspect, export, restore, rollback after each part and after settlement, lost commit reply and tamper cases. Separate cases cover 10,000 maximally JSON-escaped 4096-byte paths, 100000-entry policy, refusal before launch/open and Finding overflow. Child tests include malicious data.pkl, bomb, traversal, duplicates, corruption, truncation and deeper ZIP."
+  ],
+  "limits": "Job 3 unchanged (262144 bytes/record, 1048576 bytes/request, 256 records/operation, depth 64, 4096 validation records). 3800 pins leave validation and disposition headroom. maxEntries defaults to 10000, ceiling and private file rows 100000. Small-file default 5000 and ceiling 10000 unchanged. 512 MiB aggregate inspection result budget accommodates sixfold JSON escaping. Refuse when 6 * min(maxEntries * maxPathBytes, maxMetadataBytes) + 512 * maxEntries exceeds it. Service reports limit-exceeded with intake/result-too-large. No new project dependencies or migrations.",
+  "toolchain": "Node 24.21.0, npm 11.19.0. Installed exact runtime and disposable PostgreSQL binaries in scratch only. Live suites use isolated schemas. No hosted CI claims.",
+  "checks": [
+    {
+      "command": "npm run install:offline",
+      "exit": 0
+    },
+    {
+      "command": "npm run build",
+      "exit": 0
+    },
+    {
+      "command": "git diff --check",
+      "exit": 0
+    },
+    {
+      "command": "node --test test/intake-{records,projection,limits,session}.test.mjs",
+      "exit": 0,
+      "tests": 60,
+      "pass": 60,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {}
+    },
+    {
+      "command": "node --test test/intake-{inspection,projection}.test.mjs",
+      "exit": 0,
+      "tests": 52,
+      "pass": 52,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {}
+    },
+    {
+      "command": "node --test --test-name-pattern=checkpoint test/intake-child.test.mjs",
+      "exit": 0,
+      "pass": 2,
+      "fail": 0
+    },
+    {
+      "command": "node --test --test-name-pattern='overflow|disposition|100,000|public service publishes' test/intake-{large,hostile}.test.mjs",
+      "exit": 0,
+      "pass": 4,
+      "fail": 0
+    },
+    {
+      "command": "node --test test/intake-records.test.mjs",
+      "exit": 0,
+      "tests": 13,
+      "pass": 13,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {}
+    },
+    {
+      "command": "node --test test/{canonical-records,intake-records}.test.mjs",
+      "exit": 0,
+      "tests": 113,
+      "pass": 113,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {}
+    }
+  ],
+  "earlierRuns": [
+    {
+      "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+      "exit": 1,
+      "tests": 1957,
+      "pass": 1956,
+      "fail": 1,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {
+        "test/pg-client-socket.test.mjs:78:1": [
+          "pg client on the real driver: a silent active statement ends at the lease deadline"
+        ]
+      },
+      "tenThousandMs": 90672.623456,
+      "cause": "ENOENT at test/pg-client-socket.test.mjs:27:15 during mkdtemp in the sandbox. The existing suite fell back to a short temporary path for its Unix socket. Re-ran unchanged with permission for that path."
+    },
+    {
+      "command": "node --test test/pg-client-socket.test.mjs",
+      "exit": 0,
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {}
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 1,
+      "tests": 134,
+      "pass": 54,
+      "fail": 80,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {
+        "test/intake-adapters.test.mjs:276:3": [
+          "intake service on live PostgreSQL"
+        ],
+        "test/intake-large.test.mjs:44:1": [
+          "10,000 process measurements through PostgreSQL and archive"
+        ],
+        "test/intake-large.test.mjs:116:1": [
+          "part and disposition failures roll back every prefix, lost COMMIT replays the whole listing"
+        ],
+        "test/intake-privacy.test.mjs:179:3": [
+          "sealed intake through release and restore on live PostgreSQL"
+        ],
+        "test/intake-private.test.mjs:75:31": [
+          "postgres (live): a reference is claimed once, replayed for the same digest and refused for another",
+          "postgres (live): concurrent claims have one winner, across transactions and inside one",
+          "postgres (live): a failed transaction leaves no claim, progress, checkpoint, seal or consumption behind",
+          "postgres (live): per-file progress is replaced per path, validated and bounded",
+          "postgres (live): a checkpoint is reused only for the same hash, scanner version and policy",
+          "postgres (live): a seal leaves only at or after its release time, once, in release order",
+          "postgres (live): sealed and in-flight state is invisible to every public read and unreachable from a snapshot",
+          "postgres (live): an archive export of a store holding private state carries none of it",
+          "postgres (live): a helper the transaction did not wait for still completes as a unit before the commit",
+          "postgres (live): helpers refuse a handle whose transaction has ended and anything that is not a handle"
+        ],
+        "test/postgres/concurrency.test.mjs:38:1": [
+          "real PostgreSQL: two connections racing on one head publish one revision and one history event"
+        ],
+        "test/postgres/concurrency.test.mjs:72:1": [
+          "real PostgreSQL: a reader completes beside an open writer and retains its snapshot across commit"
+        ],
+        "test/postgres/concurrency.test.mjs:101:1": [
+          "real PostgreSQL: a server-observed lock waiter proceeds after the holder rolls back"
+        ],
+        "test/postgres/concurrency.test.mjs:152:1": [
+          "real PostgreSQL: server SQLSTATE 40001 rolls back all effects and the production retry loop succeeds"
+        ],
+        "test/postgres/conformance.test.mjs:12:43": [
+          "real PostgreSQL store: validated writes accept forward references and stored multi-hop derivation",
+          "real PostgreSQL store: validated writes reject a mixed batch with a dangling-reference parent",
+          "real PostgreSQL store: validated writes reject a mixed batch with a wrong-kind parent",
+          "real PostgreSQL store: validated writes share the subject and pin limit with a fresh head",
+          "real PostgreSQL store: validated writes share the subject and pin limit with a stale head",
+          "real PostgreSQL store: validated writes count a stored artifact reached by subject and pin once",
+          "real PostgreSQL store: validated writes do not charge a missing pin that names an included subject",
+          "real PostgreSQL store: validated writes reject a dangling reference beyond the first stored hop",
+          "real PostgreSQL store: validated writes reject a revision closing a cycle through stored heads",
+          "real PostgreSQL store: validated writes reject an ambiguous model across revisions with both models present",
+          "real PostgreSQL store: validated writes reject a real revision pinned to the wrong artifact",
+          "real PostgreSQL store: validated writes reject an artifact ID that is a stored revision ID",
+          "real PostgreSQL store: validated writes reject a revision ID that is a stored artifact ID",
+          "real PostgreSQL store: validated writes reject a change whose scope is absent from its stored target",
+          "real PostgreSQL store: validated writes reject a revision closing a predecessor cycle with a stored row",
+          "real PostgreSQL store: validated writes keep a pinned lineage claim superseded by its stored head",
+          "real PostgreSQL store: validated writes keep a pinned lineage claim retired by a stored dispute",
+          "real PostgreSQL store: validated writes reject a change pinned into a stored lineage cycle",
+          "real PostgreSQL store: validated writes accept exactly at the record limit including stored ancestors",
+          "real PostgreSQL store: validated writes accept exactly at the byte limit for a stored record",
+          "real PostgreSQL store: validated writes accept exactly at the work limit including stored edges",
+          "real PostgreSQL store: validated writes reject one beyond the record limit including stored ancestors",
+          "real PostgreSQL store: validated writes reject one beyond the byte limit for a stored record",
+          "real PostgreSQL store: validated writes reject one beyond the work limit including stored edges",
+          "real PostgreSQL store: validated writes apply the limits and the budget before a stale head",
+          "real PostgreSQL store: validated writes accept 4096 records and reject 4097 without changing storage",
+          "real PostgreSQL store: validated writes reject budget exhaustion even for an acyclic same-batch graph",
+          "real PostgreSQL store: discovery preserves structural model rows without inventing a missing name",
+          "real PostgreSQL store: discovery returns empty pages for empty indexes and missing keys",
+          "real PostgreSQL store: discovery matches NFC names and aliases once per head without ranking or fuzzy search",
+          "real PostgreSQL store: discovery ignores case across sigma, sharp s and accent forms while exact mode does not",
+          "real PostgreSQL store: discovery pages names and aliases that fold alike in stored order and binds cursors to the fold",
+          "real PostgreSQL store: discovery pages by sequence with exclusive cursors, lookahead and changing limits",
+          "real PostgreSQL store: discovery rejects invalid queries and malformed or mismatched continuations",
+          "real PostgreSQL store: discovery follows only recorded one-hop links, retaining repeated and historical sources",
+          "real PostgreSQL store: discovery reads staged writes, detaches results and closes snapshot handles",
+          "real PostgreSQL store: discovery rolls back projections and freshness on thrown and caught append failures",
+          "real PostgreSQL store: discovery is public while creation and revision still require the issued grant",
+          "real PostgreSQL store: discovery rebuilds from authorized archive import and preserves canonical data",
+          "real PostgreSQL store: discovery survives reopening with the same history, aliases and links",
+          "real PostgreSQL store: an empty store has nothing",
+          "real PostgreSQL store: appends round-trip, a transaction reads its own writes, and heads move",
+          "real PostgreSQL store: one batch keeps sequences and history in order",
+          "real PostgreSQL store: a throw at any stage rolls everything back and rethrows",
+          "real PostgreSQL store: structural violations are integrity errors that leave nothing behind",
+          "real PostgreSQL store: concurrent transactions are serialized with no lost update",
+          "real PostgreSQL store: of two writers expecting the same head, one wins; a failed writer does not block the queue",
+          "real PostgreSQL store: a read keeps one snapshot while a writer commits or waits",
+          "real PostgreSQL store: concurrent reads see whole operations only",
+          "real PostgreSQL store: stored rows are not aliased to what was passed in or handed out",
+          "real PostgreSQL store: handles are unusable once their transaction or read has ended",
+          "real PostgreSQL store: pages by sequence and rejects bounds outside 1..MAX_PAGE",
+          "real PostgreSQL store: subject ids are opaque text",
+          "real PostgreSQL store: close is idempotent and ends all access",
+          "real PostgreSQL store: committed rows survive a restart and rolled-back ones stay absent"
+        ],
+        "test/postgres/conformance.test.mjs:24:1": [
+          "inspect reads a live head in a read-only session without migrating or changing the store"
+        ],
+        "test/postgres/inbound.test.mjs:41:3": [
+          "inbound seeks past unrelated records at 5000 with prefix 2500",
+          "inbound seeks past unrelated records at 10000 with prefix 7500",
+          "inbound seeks past unrelated records at 10000 with prefix 5000"
+        ],
+        "test/postgres/silent.test.mjs:103:1": [
+          "real PostgreSQL: silence after the writer lock frees the lock, ends the lease and commits nothing"
+        ],
+        "test/postgres/silent.test.mjs:126:1": [
+          "real PostgreSQL: silence after COMMIT ends the lease and the outcome is read back once"
+        ],
+        "test/postgres/silent.test.mjs:144:1": [
+          "real PostgreSQL: silence during a running statement that holds the writer lock"
+        ]
+      },
+      "cause": "Disposable PostgreSQL 16 restart failed. All 80 failed cases reported connect ECONNREFUSED. Reinitialized a separate scratch cluster and reran."
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 0,
+      "tests": 140,
+      "pass": 140,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "serverVersion": "17.12",
+      "tenThousandMs": 143864.938386
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 0,
+      "tests": 141,
+      "pass": 141,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "serverVersion": "18.7",
+      "tenThousandMs": 140371.513274
+    },
+    {
+      "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+      "exit": 1,
+      "tests": 1959,
+      "pass": 1958,
+      "fail": 1,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {
+        "test/intake-records.test.mjs:115:1": [
+          "accepts both envelopes directly and through the dispatch without changing the input"
+        ]
+      },
+      "tenThousandMs": 117399.393444,
+      "fix": "Re-exported MAX_MANIFEST_PARTS in src/contracts/canonical/index.ts. The original assertion at test/intake-records.test.mjs:144 was retained."
+    },
+    {
+      "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+      "exit": 1,
+      "tests": 1959,
+      "pass": 1958,
+      "fail": 1,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {
+        "test/canonical-records.test.mjs:340:1": [
+          "the guide names every field, enum value and export, and its example is a valid set"
+        ]
+      },
+      "tenThousandMs": 112741.381095,
+      "fix": "The additional public export violated the documentation assertion at test/canonical-records.test.mjs:355:12. Moved the shared bound to internal manifest-limits.ts. No public exports or docs changed."
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 0,
+      "tests": 143,
+      "pass": 143,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "serverVersion": "16.16",
+      "tenThousandMs": 184701.454251
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 0,
+      "tests": 143,
+      "pass": 143,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "serverVersion": "17.12",
+      "tenThousandMs": 182901.698012
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 0,
+      "tests": 143,
+      "pass": 143,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "serverVersion": "18.7",
+      "tenThousandMs": 161386.581116
+    }
+  ],
+  "diagnostics": [
+    "Initial 10k node --test test/intake-large.test.mjs runs on memory and live PostgreSQL 16 were interrupted (130) while investigating a large strict object diff. A 2000-file scratch reduction reproduced a null-prototype archive comparison failure. Replaced prototype comparison with canonical digest equality plus independent per-file checks.",
+    "The first node --test --test-name-pattern=disposition test/intake-large.test.mjs failed at test/intake-large.test.mjs:151:12 (1 failed, 0 passed). Fixed the test to use the nested lease fence. Retest passed 1/1.",
+    "Development runs of npm run test:postgres on 17 and 18 preceded the last additional tests. Final counts below supersede them."
+  ],
+  "limitations": [
+    "Single atomic publication can hold the writer lock for a large transaction. Live testing covers 10000 files. The 100000 boundary is policy acceptance only. Worst escaped paths are exercised at projection level.",
+    "The existing separate Finding budget can be exceeded only after scanner output is known. In that case the service retains completed measurements and publishes a compact rejection explaining the omitted Findings. The early check concerns manifest capacity.",
+    "Checkpoint ZIP scanning requires the pinned seekable directory stream. A checkpoint inside an already sequential outer archive remains incomplete. No recursive archive extraction.",
+    "Archive restore carries public records, not private claim or seal state. Replay is tested on the original store. Existing CLI archive size guard still applies."
+  ],
+  "notRun": [
+    "No prior worker STATUS or pre-review evidence was present to reconcile.",
+    "Documentation, release commit, patch, bundle and independent review are outside this item."
+  ],
+  "fabrication": "No results or source inputs were fabricated.",
+  "finalRuns": [
+    {
+      "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+      "exit": 0,
+      "tests": 1959,
+      "pass": 1959,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "tenThousandMs": 113786.169812
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 0,
+      "tests": 143,
+      "pass": 143,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "serverVersion": "16.16",
+      "tenThousandMs": 167351.554993
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 0,
+      "tests": 143,
+      "pass": 143,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "serverVersion": "17.12",
+      "tenThousandMs": 150890.773271
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 0,
+      "tests": 143,
+      "pass": 143,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "failingTestsByLocation": {},
+      "serverVersion": "18.7",
+      "tenThousandMs": 149044.276862
+    }
+  ],
+  "remainingIntegrationIssues": [
+    "No local failures remain. Compatibility with any absent worker overlay or pre-review changes could not be checked."
+  ],
+  "verification": "All 29 implementation and test files byte-match the four final test trees. Strict check rerun with the original Unix socket fixture enabled. No suites skipped.",
+  "sourceDigest": "sha256:0a03a6232eefaaf38e93f2d2d7a3804aa431c37714698a2e5694040d9cd468fa"
+}

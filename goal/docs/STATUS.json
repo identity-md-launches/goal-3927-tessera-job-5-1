@@ -1,0 +1,159 @@
+{
+  "item": "docs",
+  "batch": "job51-e2-integrate",
+  "state": "partial: guide corrected against the code present; Job 5.1 behaviour is not documented because no implementation is on the trunk",
+  "base": {
+    "commit": "54919be5f0feaeca257144514eeebfe52ffbc13f",
+    "tree": "14685a24efa1da9915b5ae38a468252ab31391b0",
+    "verified": true
+  },
+  "inputTrunk": {
+    "commit": "0243d7da4a4337ae8b16bcdf15bb4ead736fd68f",
+    "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    "content": "empty tree, one commit; no src/, schemas/, test/, scripts/, fixtures/, docs/ or goal/*/STATUS.json, so the overlay added nothing"
+  },
+  "changedFiles": [
+    "docs/intake.md",
+    "goal/docs/STATUS.json"
+  ],
+  "docsIntakeSha256": "4be03d80a30d79c614f9b1a7d85c42df37ad091b6e7ddf0492ccd72bea29f264",
+  "implementedInterfaces": {
+    "addedByThisItem": [],
+    "observedInBase": {
+      "schemaVersions": "v1 only",
+      "manifest": "one package-manifest record (basis intake-observed) per inspection",
+      "dispositionPin": [
+        "manifestId",
+        "manifestRevisionId"
+      ],
+      "publication": "one records.create operation in one transaction",
+      "maxEntries": {
+        "default": 10000,
+        "ceiling": 10000
+      },
+      "job3Limits": {
+        "maxRequestBytes": 1048576,
+        "maxRecordsPerOperation": 256,
+        "maxRecordBytes": 262144,
+        "maxDepth": 64
+      },
+      "torchZip": "hashed, one nested-container-unscanned Finding, incomplete; members never read"
+    }
+  },
+  "notImplementedInAvailableCode": [
+    "multi-record manifest and new schema versions",
+    "maxEntries ceiling of at least 100000",
+    "ordered digest and per-part pins in the disposition",
+    "part publication, replay and recovery",
+    "complete-reader behaviour over parts",
+    "early refusal code for unrecordable packages",
+    "PyTorch ZIP member scanning"
+  ],
+  "docChanges": [
+    "Corrected the claim that many sharded models fit: the 256-record cap binds before the 256 KiB manifest cap, because scanner Findings count",
+    "Added measured capacity by file kind",
+    "Stated which refusals precede hashing and which do not, and that overflow has no intake/ code",
+    "Listed what an unscanned PyTorch ZIP can hide and that the Finding names no member",
+    "Described the manifest pin and single-transaction visibility",
+    "Added a Known gaps section for the four undelivered Job 5.1 behaviours"
+  ],
+  "measuredEndToEndMemoryAdapter": {
+    "safetensorsNoMetadata": {
+      "recorded": 126,
+      "refused": 127
+    },
+    "safetensorsWithMetadata": {
+      "recorded": 84,
+      "refused": 85
+    },
+    "gguf": {
+      "recorded": 253,
+      "refused": 254
+    },
+    "torchZip": {
+      "recorded": 126,
+      "refused": 127
+    },
+    "safetensors163ShardNames": "rejected-at-intake",
+    "opaquePartFiles": {
+      "recorded": 632,
+      "refused": 700
+    },
+    "maliciousDataPkl": "accepted-for-review, only nested-container-unscanned plus incomplete",
+    "traversalNamedBombIn_pt": "accepted-for-review, same two Findings",
+    "entryCap10With20Files": {
+      "zip": "0 files listed",
+      "directory": "10 files listed",
+      "tar": "10 files listed"
+    }
+  },
+  "measuredProjectionOnly": {
+    "opaquePartFiles": 631,
+    "opaque4000BytePaths": 59,
+    "note": "synthetic 4 GiB sizes, so slightly larger entries than the end-to-end run"
+  },
+  "environment": {
+    "node": "24.21.0",
+    "npm": "11.19.0"
+  },
+  "commands": [
+    {
+      "command": "npm run install:offline && npm run build",
+      "exit": 0,
+      "status": "passed"
+    },
+    {
+      "command": "npm test",
+      "when": "before the guide edit, unmodified base",
+      "status": "failed",
+      "exit": "nonzero (not captured)",
+      "tests": 1951,
+      "pass": 1947,
+      "fail": 1,
+      "skipped": 3,
+      "failing": [
+        {
+          "file": "test/pg-client-socket.test.mjs:78",
+          "name": "pg client on the real driver: a silent active statement ends at the lease deadline",
+          "error": "listen EPERM on a Unix socket; the sandbox here forbids it. Repeated on an isolated rerun"
+        }
+      ],
+      "skippedReason": "three network-guard tests run only under npm run check"
+    },
+    {
+      "command": "node --test test/docs.test.mjs test/intake-*.test.mjs test/persistence-limits.test.mjs",
+      "when": "after the guide edit",
+      "exit": 0,
+      "status": "passed",
+      "tests": 734,
+      "pass": 734,
+      "fail": 0
+    },
+    {
+      "command": "guide example extracted from docs/intake.md and run beside dist/",
+      "when": "after the guide edit",
+      "exit": 0,
+      "status": "passed"
+    },
+    {
+      "command": "scratch check of the guide tables against dist/intake/policy.js",
+      "exit": 0,
+      "status": "passed",
+      "checked": "13 limit rows (default, ceiling accepted, ceiling + 1 refused), 3 budget rows, 2 worked budget rows"
+    }
+  ],
+  "notRun": [
+    "npm run test:postgres on 16, 17, 18",
+    "TESSERA_STRICT_RUNTIME=1 npm run check",
+    "capacity measurements on the PostgreSQL adapter",
+    "full npm test after the guide edit (no test reads docs/intake.md)"
+  ],
+  "testsDocsAdjustment": "None needed: test/docs.test.mjs does not read docs/intake.md. Optional: have it run the guide example and compare the limit table.",
+  "dependencies": "none added",
+  "remainingIntegrationIssues": [
+    "Trunk was empty at this wave: land the implementation, or start this item from a trunk that has it, then rerun this item.",
+    "If an implementation merges in the same wave, docs/intake.md is wrong in these places until rerun: the maxEntries table row and the paragraph after the table, the PyTorch text under What gets inspected, the manifest pin paragraph, How many files fit, When a refusal happens, and Known gaps.",
+    "Design input: splitting only the manifest will not record 10000 scanned files. Findings also use the 256 records per operation (safetensors 2-3 each, PyTorch ZIP 2), so Findings must span operations too.",
+    "Raising maxEntries also needs INTAKE_STATE_LIMITS.maxFilesPerClaim (10000 progress rows, src/persistence/intake-state.ts:36) and maxSmallFiles (default 5000, which refuses 10000 files of 4096 bytes or less) considered."
+  ]
+}
