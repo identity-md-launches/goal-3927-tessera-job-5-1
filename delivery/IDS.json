@@ -1,0 +1,134 @@
+{
+  "base": "54919be5f0feaeca257144514eeebfe52ffbc13f",
+  "baseTree": "14685a24efa1da9915b5ae38a468252ab31391b0",
+  "commit": "bc481780d98f3f51bb0dd9010818a8c96944250e",
+  "tree": "4541cde3c9986be1aadb344c1a4e3ef176034efb",
+  "parent": "54919be5f0feaeca257144514eeebfe52ffbc13f",
+  "author": "IdentityMD contributor <contributor@identitymd.invalid>",
+  "committer": "IdentityMD contributor <contributor@identitymd.invalid>",
+  "authorDate": "2026-12-27T03:00:33+00:00",
+  "committerDate": "2026-12-27T03:00:33+00:00",
+  "message": "Add multi-record intake manifests and PyTorch ZIP pickle scanning",
+  "changedFiles": [
+    {
+      "status": "M",
+      "path": "docs/intake.md"
+    },
+    {
+      "status": "A",
+      "path": "schemas/intake-disposition-record.v2.schema.json"
+    },
+    {
+      "status": "M",
+      "path": "scripts/test-postgres.mjs"
+    },
+    {
+      "status": "M",
+      "path": "src/contracts/canonical/intake.ts"
+    },
+    {
+      "status": "A",
+      "path": "src/contracts/canonical/manifest-limits.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/contracts/canonical/record-set.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/input.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/inspection.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/policy.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/ports.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/process-protocol.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/projection.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/publication.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/safetensors.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/intake/service.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/persistence/contracts.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/persistence/discovery.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/persistence/export.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/persistence/intake-state.ts"
+    },
+    {
+      "status": "A",
+      "path": "src/persistence/manifest-parts.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/persistence/operations.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/persistence/references.ts"
+    },
+    {
+      "status": "M",
+      "path": "src/persistence/validation.ts"
+    },
+    {
+      "status": "M",
+      "path": "test/intake-child.test.mjs"
+    },
+    {
+      "status": "M",
+      "path": "test/intake-inspection.test.mjs"
+    },
+    {
+      "status": "A",
+      "path": "test/intake-large.test.mjs"
+    },
+    {
+      "status": "M",
+      "path": "test/intake-limits.test.mjs"
+    },
+    {
+      "status": "M",
+      "path": "test/intake-private.test.mjs"
+    },
+    {
+      "status": "M",
+      "path": "test/intake-projection.test.mjs"
+    },
+    {
+      "status": "M",
+      "path": "test/intake-session.test.mjs"
+    }
+  ]
+}

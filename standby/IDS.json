@@ -1,0 +1,142 @@
+{
+  "base": {
+    "commit": "54919be5f0feaeca257144514eeebfe52ffbc13f",
+    "tree": "14685a24efa1da9915b5ae38a468252ab31391b0"
+  },
+  "commit": "089fb760d985727e245a11c017d206766240cffd",
+  "tree": "562fe681af5a3c9e8bfe02ee7ced953957d729d1",
+  "parent": "54919be5f0feaeca257144514eeebfe52ffbc13f",
+  "author": {
+    "name": "IdentityMD contributor",
+    "email": "contributor@identitymd.invalid"
+  },
+  "committer": {
+    "name": "IdentityMD contributor",
+    "email": "contributor@identitymd.invalid"
+  },
+  "authorDate": "2026-12-27T03:00:33Z",
+  "committerDate": "2026-12-27T03:00:33Z",
+  "message": "Add multi-record intake manifests and PyTorch ZIP pickle scanning",
+  "changedFiles": [
+    {
+      "path": "docs/intake.md",
+      "status": "modified"
+    },
+    {
+      "path": "schemas/intake-disposition-record.v2.schema.json",
+      "status": "added"
+    },
+    {
+      "path": "scripts/test-postgres.mjs",
+      "status": "modified"
+    },
+    {
+      "path": "src/contracts/canonical/intake.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/contracts/canonical/manifest-limits.ts",
+      "status": "added"
+    },
+    {
+      "path": "src/contracts/canonical/record-set.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/input.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/inspection.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/policy.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/ports.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/process-protocol.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/projection.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/publication.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/safetensors.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/intake/service.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/persistence/contracts.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/persistence/discovery.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/persistence/export.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/persistence/intake-state.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/persistence/manifest-parts.ts",
+      "status": "added"
+    },
+    {
+      "path": "src/persistence/operations.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/persistence/references.ts",
+      "status": "modified"
+    },
+    {
+      "path": "src/persistence/validation.ts",
+      "status": "modified"
+    },
+    {
+      "path": "test/intake-child.test.mjs",
+      "status": "modified"
+    },
+    {
+      "path": "test/intake-inspection.test.mjs",
+      "status": "modified"
+    },
+    {
+      "path": "test/intake-large.test.mjs",
+      "status": "added"
+    },
+    {
+      "path": "test/intake-limits.test.mjs",
+      "status": "modified"
+    },
+    {
+      "path": "test/intake-private.test.mjs",
+      "status": "modified"
+    },
+    {
+      "path": "test/intake-projection.test.mjs",
+      "status": "modified"
+    },
+    {
+      "path": "test/intake-session.test.mjs",
+      "status": "modified"
+    }
+  ]
+}

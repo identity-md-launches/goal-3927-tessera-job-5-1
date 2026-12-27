@@ -1,0 +1,1738 @@
+From 089fb760d985727e245a11c017d206766240cffd Mon Sep 17 00:00:00 2001
+From: IdentityMD contributor <contributor@identitymd.invalid>
+Date: Sun, 27 Dec 2026 03:00:33 +0000
+Subject: [PATCH] Add multi-record intake manifests and PyTorch ZIP pickle
+ scanning
+
+---
+ docs/intake.md                                | 265 ++++++++++++++++--
+ .../intake-disposition-record.v2.schema.json  | 109 +++++++
+ scripts/test-postgres.mjs                     |   2 +-
+ src/contracts/canonical/intake.ts             |  23 +-
+ src/contracts/canonical/manifest-limits.ts    |   3 +
+ src/contracts/canonical/record-set.ts         |  20 ++
+ src/intake/input.ts                           |   6 +-
+ src/intake/inspection.ts                      |  76 ++++-
+ src/intake/policy.ts                          |  18 +-
+ src/intake/ports.ts                           |   2 +
+ src/intake/process-protocol.ts                |   4 +-
+ src/intake/projection.ts                      |  55 +++-
+ src/intake/publication.ts                     |  40 ++-
+ src/intake/safetensors.ts                     |   2 +-
+ src/intake/service.ts                         |  15 +-
+ src/persistence/contracts.ts                  |   2 +-
+ src/persistence/discovery.ts                  |  10 +-
+ src/persistence/export.ts                     |   7 +
+ src/persistence/intake-state.ts               |  29 +-
+ src/persistence/manifest-parts.ts             |  40 +++
+ src/persistence/operations.ts                 |  10 +-
+ src/persistence/references.ts                 |   3 +
+ src/persistence/validation.ts                 |   2 +-
+ test/intake-child.test.mjs                    |  47 ++++
+ test/intake-inspection.test.mjs               |   8 +
+ test/intake-large.test.mjs                    | 236 ++++++++++++++++
+ test/intake-limits.test.mjs                   |   2 +-
+ test/intake-private.test.mjs                  |   2 +-
+ test/intake-projection.test.mjs               |  24 +-
+ test/intake-session.test.mjs                  |   2 +-
+ 30 files changed, 986 insertions(+), 78 deletions(-)
+ create mode 100644 schemas/intake-disposition-record.v2.schema.json
+ create mode 100644 src/contracts/canonical/manifest-limits.ts
+ create mode 100644 src/persistence/manifest-parts.ts
+ create mode 100644 test/intake-large.test.mjs
+
+diff --git a/docs/intake.md b/docs/intake.md
+index d53c12bccb91e47d8019b9e2e6076b21d2dacb13..0d917fb0373601fedf85b4b2a117b909468e632e 100644
+--- a/docs/intake.md
++++ b/docs/intake.md
+@@ -116,7 +116,7 @@ integers so operators can compare settings directly.
+ | --- | ---: | ---: | --- | --- |
+ | maxFileBytes | 1099511627776 | 17592186044416 | bytes bigint | One 1 TiB shard fits |
+ | maxPackageBytes | 4398046511104 | 17592186044416 | bytes bigint | Four such shards fit, must cover maxFileBytes |
+-| maxEntries | 10000 | 10000 | entries | Includes directories to bound traversal and progress rows |
++| maxEntries | 10000 | 100000 | entries | Includes directories. The default listing always fits, larger values need the capacity check below |
+ | smallFileBytes | 4096 | 17592186044416 | bytes bigint | At or below one typical page counts as small |
+ | maxSmallFiles | 5000 | 10000 | files | Limits per-open overhead, zero forbids even empty files |
+ | maxMetadataBytes | 67108864 | 17592186044416 | bytes bigint | Bounds aggregate names and archive bookkeeping |
+@@ -128,6 +128,13 @@ integers so operators can compare settings directly.
+ | maxReadChunkBytes | 1048576 | 16777216 | bytes | Amortizes reads while bounding buffers |
+ | maxConcurrency | 4 | 16 | children | Bounds simultaneous inspectors in one parent |
+ 
++**The listing fits at the default maxEntries, whatever the path lengths.** Two
++other things can still stop a package: a policy whose worst case cannot be
++reported is [refused before hashing](#when-a-refusal-happens), and a package
++that produces too many Findings is
++[rejected after it](#how-many-files-fit). maxSmallFiles keeps its ceiling of
++10000, so most files of a larger package must exceed smallFileBytes.
++
+ Equality passes each upper-bound check. One extra byte, entry or segment
+ fails that check. Declared and observed totals are checked separately.
+ Inflation must stay within compressed bytes consumed times the ratio, even
+@@ -192,15 +199,62 @@ Job 1 SHA-256 over uncompressed bytes, including payload beyond scan limits.
+   Encryption, multi-disk layouts, unsupported flags or methods, contradictory
+   local and central records and bad checksums fail.
+ - Classification uses names and up to 16 prefix bytes. Recognized nested
+-  containers generally fail. ZIP-based .pt, .pth, .ckpt and .bin members
+-  are hashed with an incomplete Finding for unscanned internal content.
+-  This is the default `torch.save` format, so most current PyTorch files
+-  are only partly inspected: the pickle inside them is not scanned. Such a
+-  package can still be `accepted-for-review`; that disposition is not a
+-  safety pass, and admission must treat incomplete coverage explicitly.
++  containers generally fail. ZIP-based .pt, .pth, .ckpt and .bin files are
++  the exception, see [PyTorch ZIP files](#pytorch-zip-files).
+   Opaque members can be hashed without a format scan. Disguised formats
+   may evade detection.
+ 
++### PyTorch ZIP files
++
++A .pt, .pth, .ckpt or .bin file that starts with ZIP magic is the default
++`torch.save` format. When it lies in a **directory** input, intake opens it
++with the same ZIP reader and sends each pickle member through the same opcode
++scanner. Nothing is unpickled or extracted. The file itself is still hashed
++whole and listed as one manifest entry.
++
++- A member counts as a pickle if its extension is .pkl, .pickle, .p, .pck,
++  .sav, .joblib, .dill, .pt, .pth or .ckpt, or if it starts with a
++  protocol 2–5 prologue. Every other member is read to its end too, which
++  checks its length, CRC and inflation.
++- Findings belong to the outer file and name the member. The detail is JSON
++  such as `{"member":"archive/data.pkl","detail":"..."}`, where the inner
++  detail is what the pickle scanner reports for a plain .pkl file.
++- The limits of the policy apply again inside each such file, counted from
++  zero: maxEntries, maxSmallFiles, maxMetadataBytes, file and package bytes,
++  path rules, depth and maxCompressionRatio. maxPickleScanBytes is one budget
++  shared by all pickle members of the file.
++- Archives inside the file are not opened.
++
++**Coverage is complete only if at least one pickle was found and every
++recognized pickle member was scanned to its end.** Otherwise the file is
++marked incomplete and a Finding says why:
++
++| Inside the file | Finding | Scanned before it stopped |
++| --- | --- | --- |
++| Traversal name | `nested-container-unscanned`, `intake/path-traversal` | nothing |
++| Duplicate member name | `nested-container-unscanned`, `intake/path-collision` | nothing |
++| Compression bomb | `nested-container-unscanned`, `intake/compression-ratio` | at most the members before it |
++| Too many members or small members | `nested-container-unscanned`, `intake/too-many-entries` or `intake/too-many-small-files` | nothing |
++| Damaged or cut-off archive | `nested-container-unscanned`, usually `intake/path-ambiguous` | at most the members before the damage |
++| Pickle that ends early, is dynamic or exceeds a scanner bound | `pickle-incomplete` and `pickle-scan-truncated` | that pickle up to the reported point |
++| Nested archive member | `nested-container-unscanned` with the member path | all other members |
++| No recognized pickle | `nested-container-unscanned`, "No pickle scanned" | nothing |
++
++These cases do not reject the package. It can still be `accepted-for-review`.
++That disposition is not a safety pass, and admission must treat incomplete
++coverage explicitly.
++
++**Expect an ordinary checkpoint to be incomplete.** `torch.save` rebuilds each
++tensor through a pickle call, which the opcode scanner reports as dynamic
++behavior, so even one tensor makes the file incomplete. Around 20 tensors
++reach the scanner's bound of 128 Findings. The scan of that pickle ends there,
++and an import later in it is not reported.
++
++A checkpoint inside a tar or ZIP package is hashed but its members are not
++scanned. Unpack the package into a directory first. If the checkpoint is
++itself the `kind: "file"` input, it is treated as a ZIP package: its members
++become the manifest entries and pickles are scanned as ordinary members.
++
+ ### Scanner boundaries
+ 
+ **Safetensors** uses a little-endian 64-bit JSON byte length checked against
+@@ -233,7 +287,8 @@ The memory store lasts for its instance. For durable operation use Job 3
+ configured client and migrations. Keep the database and backups private.
+ Inspection occurs outside write transactions. Fenced publication commits
+ the scanner source, `intake-observed` manifest, pinned Job 2 disposition,
+-Findings or private seals, receipt and settlement together. Components
++Findings or private seals, receipt and settlement together. A long manifest
++is split into [parts](#manifest-parts). Components
+ carry a path description, SHA-256 fingerprint and decimal byteLength
+ relationship. The disposition records process profile, scanner version and
+ policy digest. A completed nonempty inspection can be `accepted-for-review`
+@@ -243,23 +298,156 @@ A runner or transaction failure can leave no disposition. Check the result
+ before interpreting any records.
+ 
+ Scanner output has separate defaults of 160 Findings per file, 64 characters
+-for kind and 8192 for detail, 48 KiB per file event and 64 MiB retained.
++for kind and 8192 for detail, 48 KiB per file event and 512 MiB retained.
+ Progress intervals are 64 MiB and 250 ms with session writes throttled
+ at 1000 ms and a 4000000-event limit. The wire caps frames at 1 MiB.
+ Output bounds may reduce coverage or stop inspection.
+ 
+-Job 3 allows 256 records per operation, 256 KiB per record including the
+-entire manifest, 1 MiB per request and depth 64. Projection charges sealed
+-Findings too. Even well below 10000 entries these limits can overflow.
+-**Each file takes about 400 bytes of the single manifest record**, so a
+-package of about 630 files with ordinary names (for example
+-`model-00001-of-00163.safetensors` or `data/train/part-000001.parquet`)
+-already fills it; longer paths lower that number. This is found only when
+-the whole package has been inspected, not early. Many sharded models fit;
+-many datasets do not.
+-Projection then tries a compact rejection with an empty partial manifest
+-and a Finding explaining omitted observations. No oversized record is
+-silently split. Validation or write failure can still prevent publication.
++### Manifest parts
++
++A listing that fits one 256 KiB record is stored as before: one
++`intake-observed` manifest and a version 1 disposition. A longer listing is
++split into parts. Each part is an ordinary version 1 package manifest record
++with its own manifest ID and revision ID, filled up to the record limit. All
++parts name the same source. Entry keys run on across parts: `file-1`,
++`file-2` and so on without a gap.
++
++The disposition of a split listing has schema version 2
++([schema](../schemas/intake-disposition-record.v2.schema.json)). It has the
++version 1 fields and two more:
++
++- `partRevisionIds` lists the revision ID of every part in order, from 2 to
++  3800. The first one repeats `manifest.manifestRevisionId`.
++- `partsDigest` is one SHA-256 over all parts in that order.
++
++Only this disposition is new. Source, manifest and Finding records stay at
++version 1, version 1 dispositions stay valid, and a listing that fits one
++record still gets one. Findings pin the first part even if their file is
++listed in a later one, so look up the entry key they name across all parts.
++
++**To prove a listing is complete:**
++
++1. Resolve every ID in `partRevisionIds`, in order. A missing one means the
++   listing is incomplete.
++2. Check that the parts are distinct `intake-observed` manifests from one
++   source, that none is empty and that their entry keys count up from
++   `file-1` without a gap.
++3. Canonicalize each part with JCS (RFC 8785) and take its SHA-256 as
++   lowercase hex. This equals the `sha256` stored with the revision.
++4. Put those strings in a JSON array in part order, canonicalize the array and
++   take its SHA-256. It must equal `partsDigest`.
++
++Tessera makes these checks itself when it writes a version 2 disposition, on
++discovery, when it verifies a receipt for a replay and when it reads an
++archive for `inspect` or restore. A missing, reordered, repeated or changed
++part is an error, never a shorter listing. Discovery returns such a
++disposition with all its parts in `manifestParts`, and `inspect --json` prints
++the same field. Query for the disposition: looking up a manifest returns only
++that one part. Export and restore carry the parts as ordinary records.
++
++### Publication and replay
++
++Each part is its own Job 3 operation and passes the unchanged per-operation
++limits. The first part's operation also holds the source. The last operation
++carries your operationRef and holds the Findings and the disposition. An
++inspection with N parts therefore adds N + 1 operations to the ledger, and an
++unsplit one adds a single operation.
++
++All of these operations commit in one store transaction, with the disposition
++last. If any part fails, none of them is stored and there is nothing to clean
++up. The lease is renewed while a long publication runs.
++
++- Retry a failed publication with the same reference. The package is inspected
++  again and the whole listing gets new IDs.
++- If the commit succeeded but its reply was lost, intake finds the committed
++  result and returns it as a replay.
++- Repeating a committed request returns the same receipt after checking every
++  part. Input is not read.
++- Reusing the reference for a different request gives `conflict`.
++
++### How many files fit
++
++Job 3 limits are unchanged: 256 records per operation, 256 KiB per record,
++1 MiB per request and depth 64. Files and Findings are now limited
++separately.
++
++**Files.** A file with an ordinary name takes about 400 bytes, so one part
++holds about 630 of them.
++
++| Listing | Files per part | Parts |
++| --- | ---: | ---: |
++| 10000 files such as `data/train/part-000001.parquet` | about 630 | 16 |
++| 10000 files with 4096-byte paths | 58 | 173 |
++| 10000 files with 4096-byte paths of control characters | 10 | 1000 |
++| 100000 files such as `data/train/part-000001.parquet` | about 630 | 159 |
++
++The third row is the worst case, since JSON writes a control character as six
++bytes.
++
++**Findings.** One inspection still publishes at most 253, because the source,
++first manifest and disposition count toward the 256 records. Sealed Findings
++count too. Long Findings can reach the 1 MiB request limit first, which also
++covers the source, first part and disposition. Scanned files
++produce Findings even when nothing is wrong, and an incomplete file adds one
++more. Opaque files produce none.
++
++| Package of only these files | Findings per file | Most files accepted |
++| --- | ---: | ---: |
++| Opaque, such as .parquet | 0 | maxEntries |
++| GGUF | 1 | 253 |
++| Safetensors without a metadata block | 2 | 126 |
++| Safetensors with a metadata block | 3 | 84 |
++| PyTorch ZIP with 20 or more tensors | about 131 | 1 |
++| PyTorch ZIP inside a tar or ZIP package | 2 | 126 |
++
++Mixed packages add up their Findings. A model in 163 safetensors shards, or in
++two ordinary PyTorch shards, is therefore refused. Split it into directories
++that fit and inspect each one.
++
++### The limits and their reasons
++
++| Limit | Value | Reason |
++| --- | ---: | --- |
++| maxEntries default | 10000 | Unchanged, and its listing now always fits |
++| maxEntries ceiling | 100000 | One private progress row per file, so rows per inspection are bounded at the same number |
++| Parts per manifest | 3800 | That many pins take about 229 KB of the 256 KiB disposition, and leave room for source and Findings in the 4096-record validation set |
++| All file reports of one inspection | 512 MiB | Holds 100000 entries at the default maxMetadataBytes with every path byte escaped. One frame stays at 1 MiB |
++
++The 512 MiB also decides which policies are allowed. A policy fits if
++
++```
++6 × min(maxEntries × maxPathBytes, maxMetadataBytes) + 512 × maxEntries ≤ 536870912
++```
++
++Six bytes is the longest JSON escape of one path byte, and 512 bytes cover the
++other fields of a file. The defaults need 250880000. With maxEntries at 100000
++and the other defaults the sum is 453853184. Up to 21399 entries any
++maxMetadataBytes fits. At 100000 entries it can be raised to 80945152 at most.
++
++### When a refusal happens
++
++**Before hashing.** A policy that fails the formula above can always be
++constructed, but `start` refuses to use it. It returns status `invalid` with
++error code `limit-exceeded` and a message starting with
++`intake/result-too-large`. No process is started, no input is opened and
++nothing is recorded, so the reference stays free. An already committed
++reference still replays. Lower maxEntries, maxPathBytes or maxMetadataBytes.
++
++**During inspection.** A rejected inspection records its code in a package
++Finding, for example `Inspection rejected with code intake/too-many-entries.`
++A ZIP package checks its declared entry count before reading any member.
++Directories and tar files are counted while they are walked, so files before
++the entry that breaks a limit are already hashed and remain listed in the
++partial manifest.
++
++**After hashing.** The number of Findings is known only once the files have
++been scanned. If they do not fit, the result is `rejected-at-intake` with the
++Finding "Inspection rejected with code intake/result-too-large. Scanner
++findings omitted." The manifest still lists the size and SHA-256 of every
++completed file, in parts if needed, but no scanner observation is kept.
++Validation or write failure can still prevent publication.
++
++### Embargoed Findings
+ 
+ An embargo seals Findings in private state, **leaving manifest paths,
+ sizes and hashes public**. Avoid secrets in filenames. There is no public
+@@ -273,6 +461,41 @@ releaseAt. The normal public history records the original seal instant in
+ release replays without consuming another item. Database administrators
+ remain trusted. Separation provides no encryption guarantee.
+ 
++## Design limitations
++
++This release does not do the following. Do not plan around them:
++
++- **Too many Findings are not refused early.** Only the policy is checked
++  before hashing. A package over the 253-Finding limit is inspected in full
++  and then rejected. Findings are not spread over several operations.
++- **Real checkpoints do not reach complete coverage**, for the reasons given
++  under [PyTorch ZIP files](#pytorch-zip-files), and the Findings of two of
++  them usually do not fit one inspection.
++- **Large checkpoints can hit the inactivity limit.** A PyTorch ZIP is read
++  twice, first member by member and then as a whole for its hash. The first
++  pass reports no progress. If it takes longer than the inactivity allowance,
++  60 seconds by default, `start` returns `running-failed` with
++  `inactivity-exceeded` and records nothing. In one measurement that pass read
++  roughly 130 MB per second, which puts the limit near 8 GB per file. Raise
++  `inactivity.baseMs`, up to `inactivity.maxMs`, for larger files.
++- **PyTorch members are scanned only for files in a directory input**, never
++  inside a tar or ZIP package. Archives inside a checkpoint are not opened.
++- **A pickle can be missed.** A protocol 0 or 1 pickle member without a pickle
++  extension is not recognized and does not make the file incomplete. In the
++  other direction, tensor data that happens to start like a pickle is scanned
++  as one and makes the file incomplete.
++- **A listing is always returned whole.** There is no paging within it, so a
++  discovery page of several large dispositions can be large. The `inspect`
++  command reads archives up to 256 MiB, which a listing of 100000 very long
++  paths exceeds.
++- **Publication is one transaction.** Its length and memory grow with the
++  listing. Process inspections of 100000 files have been run only against the
++  memory store. The PostgreSQL tests go up to 10000.
++- **Older releases do not know the version 2 disposition** and cannot restore
++  an archive that contains one.
++- **`partsDigest` is not a signature.** It proves that the parts match the
++  disposition. Someone who can rewrite the database can replace both.
++
+ ## Process boundary and residual races
+ 
+ The default isolation runner starts a fresh Node child per inspection.
+diff --git a/schemas/intake-disposition-record.v2.schema.json b/schemas/intake-disposition-record.v2.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2d59c3a31b17cbeb9e68038ff185d0535f799d3
+--- /dev/null
++++ b/schemas/intake-disposition-record.v2.schema.json
+@@ -0,0 +1,109 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://github.com/khaed1/Tessera/schemas/intake-disposition-record.v2.schema.json",
++  "title": "Intake Disposition Record v2",
++  "$comment": "The primary pin must identify the first part. Resolve partRevisionIds in order, verify consecutive entry keys, and compare partsDigest with SHA-256 of the JCS array of lowercase SHA-256 hex digests of the JCS manifest records.",
++  "type": "object",
++  "additionalProperties": false,
++  "required": [
++    "schemaVersion",
++    "recordType",
++    "intakeId",
++    "revisionId",
++    "manifest",
++    "status",
++    "profile",
++    "scannerVersion",
++    "policyDigest",
++    "partRevisionIds",
++    "partsDigest"
++  ],
++  "properties": {
++    "schemaVersion": {
++      "const": "2"
++    },
++    "recordType": {
++      "const": "intake-disposition"
++    },
++    "intakeId": {
++      "type": "string",
++      "pattern": "^urn:tessera:intake:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
++    },
++    "revisionId": {
++      "$ref": "#/$defs/revisionId"
++    },
++    "manifest": {
++      "type": "object",
++      "additionalProperties": false,
++      "required": [
++        "manifestId",
++        "manifestRevisionId"
++      ],
++      "properties": {
++        "manifestId": {
++          "$ref": "#/$defs/manifestId"
++        },
++        "manifestRevisionId": {
++          "$ref": "#/$defs/revisionId"
++        }
++      }
++    },
++    "status": {
++      "type": "object",
++      "additionalProperties": false,
++      "required": [
++        "schemaVersion",
++        "intakeDisposition"
++      ],
++      "properties": {
++        "schemaVersion": {
++          "const": "1"
++        },
++        "intakeDisposition": {
++          "description": "D-02 assessment outcome. Acceptance means further review only.",
++          "type": "string",
++          "enum": [
++            "accepted-for-review",
++            "needs-information",
++            "rejected-at-intake",
++            "withdrawn-closed"
++          ]
++        }
++      }
++    },
++    "profile": {
++      "const": "process"
++    },
++    "scannerVersion": {
++      "type": "string",
++      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
++    },
++    "policyDigest": {
++      "type": "string",
++      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
++    },
++    "partRevisionIds": {
++      "type": "array",
++      "minItems": 2,
++      "maxItems": 3800,
++      "uniqueItems": true,
++      "items": {
++        "$ref": "#/$defs/revisionId"
++      }
++    },
++    "partsDigest": {
++      "type": "string",
++      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
++    }
++  },
++  "$defs": {
++    "revisionId": {
++      "type": "string",
++      "pattern": "^urn:tessera:revision:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
++    },
++    "manifestId": {
++      "type": "string",
++      "pattern": "^urn:tessera:manifest:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
++    }
++  }
++}
+diff --git a/scripts/test-postgres.mjs b/scripts/test-postgres.mjs
+index aeaf666261967b782c252ec408180d407ae23dea..175931ad612bb407192ff963386c365f3bc5ecf2 100644
+--- a/scripts/test-postgres.mjs
++++ b/scripts/test-postgres.mjs
+@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
+ const root = fileURLToPath(new URL("../", import.meta.url));
+ const suites = ["test/postgres/conformance.test.mjs", "test/postgres/concurrency.test.mjs", "test/postgres/silent.test.mjs",
+   "test/postgres/inbound.test.mjs", "test/intake-private.test.mjs",
+-  "test/intake-adapters.test.mjs", "test/intake-privacy.test.mjs"];
++  "test/intake-adapters.test.mjs", "test/intake-privacy.test.mjs", "test/intake-large.test.mjs"];
+ function fail(message) {
+   console.error(`[test:postgres] ${message}`);
+   process.exit(1);
+diff --git a/src/contracts/canonical/intake.ts b/src/contracts/canonical/intake.ts
+index 884f79af75bda7d1ccc0f017bcf6a6c8a8ae84d8..ef59162c0143da066bac11fcc97165112872d2a7 100644
+--- a/src/contracts/canonical/intake.ts
++++ b/src/contracts/canonical/intake.ts
+@@ -1,5 +1,5 @@
+ /**
+- * Intake records v1 (Job 5): the two immutable public envelopes an intake
++ * Intake records v1 and multipart dispositions v2: the two immutable public envelopes an intake
+  * leaves behind. An Intake Disposition Record states the outcome of one
+  * bounded inspection; a Finding Record publishes one Finding. Both pin the
+  * exact `intake-observed` Package Manifest revision they speak about.
+@@ -14,6 +14,7 @@
+  * Inputs are decoded JSON values and are never changed. Checks that need
+  * other records (the pin's kind, subject and basis) are in ./record-set.ts.
+  */
++import { MAX_MANIFEST_PARTS } from "./manifest-limits.js";
+ import type { ValidationIssue, ValidationResult } from "../index.js";
+ import { validateFinding, type Finding, type FindingId } from "./finding.js";
+ import { validateStatus, type IntakeDisposition } from "./status.js";
+@@ -50,7 +51,10 @@ export interface IntakeStatus {
+ }
+ 
+ export interface IntakeDispositionRecord {
+-  schemaVersion: typeof INTAKE_RECORD_SCHEMA_VERSION;
++  schemaVersion: "1" | "2";
++  /** V2 only. The first revision repeats the primary manifest pin. */
++  partRevisionIds?: IntakeRevisionId[];
++  partsDigest?: string;
+   recordType: "intake-disposition";
+   /** Identifies this intake. Immutable: one intake has exactly one disposition revision. */
+   intakeId: IntakeId;
+@@ -155,7 +159,8 @@ function nested(errors: ValidationIssue[], prefix: string, found: readonly Valid
+ 
+ /** The members both envelopes share. Returns the pinned manifest's subject when it is well formed. */
+ function envelope(fields: Fields, recordType: IntakeRecord["recordType"], errors: ValidationIssue[]): string | undefined {
+-  constant(fields, "schemaVersion", "", INTAKE_RECORD_SCHEMA_VERSION, errors);
++  constant(fields, "schemaVersion", "", recordType === "intake-disposition" && "partRevisionIds" in fields
++    ? "2" : INTAKE_RECORD_SCHEMA_VERSION, errors);
+   constant(fields, "recordType", "", recordType, errors);
+   text(fields, "revisionId", "", REVISION_ID, errors);
+   if (!("manifest" in fields)) return undefined;
+@@ -176,9 +181,19 @@ const FINDING_FIELDS = Object.freeze(["schemaVersion", "recordType", "findingId"
+  */
+ export function validateIntakeDispositionRecord(value: unknown): ValidationResult<IntakeDispositionRecord> {
+   const errors: ValidationIssue[] = [];
+-  const fields = closed(value, "", DISPOSITION_FIELDS, errors);
++  const multi = value !== null && typeof value === "object" && "schemaVersion" in value && value.schemaVersion === "2";
++  const fields = closed(value, "", multi ? [...DISPOSITION_FIELDS, "partRevisionIds", "partsDigest"] : DISPOSITION_FIELDS, errors);
+   if (!fields) return { valid: false, errors };
+   envelope(fields, "intake-disposition", errors);
++  if (multi) {
++    text(fields, "partsDigest", "", POLICY_DIGEST_PATTERN, errors);
++    const ids = fields.partRevisionIds;
++    if (!Array.isArray(ids) || ids.length < 2 || ids.length > MAX_MANIFEST_PARTS ||
++        new Set(ids).size !== ids.length || Array.from(ids).some(id => typeof id !== "string" || !REVISION_ID.test(id)) ||
++        ids[0] !== (fields.manifest as IntakeManifestPin | undefined)?.manifestRevisionId) {
++      errors.push(issue("/partRevisionIds", "consistency", "must pin distinct ordered revisions starting with the primary pin"));
++    }
++  }
+   text(fields, "intakeId", "", INTAKE_ID, errors);
+   if ("profile" in fields && !(INTAKE_PROFILES as readonly unknown[]).includes(fields.profile)) {
+     errors.push(issue("/profile", "enum", "must be equal to one of the allowed values", { allowedValues: [...INTAKE_PROFILES] }));
+diff --git a/src/contracts/canonical/manifest-limits.ts b/src/contracts/canonical/manifest-limits.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..25c3a679423f5bf98cbf7e358da5d49d79c96cee
+--- /dev/null
++++ b/src/contracts/canonical/manifest-limits.ts
+@@ -0,0 +1,3 @@
++// 3,800 JSON revision pins fit one 256 KiB disposition and leave room
++// for the source and Findings inside Job 3's 4,096-record validation set.
++export const MAX_MANIFEST_PARTS = 3800;
+diff --git a/src/contracts/canonical/record-set.ts b/src/contracts/canonical/record-set.ts
+index 316ad1c8d56c8aa69950bc9d5248a720b7df2fa0..6a7a2c09950acd8074e5b74497cad1ac04c358c3 100644
+--- a/src/contracts/canonical/record-set.ts
++++ b/src/contracts/canonical/record-set.ts
+@@ -1,3 +1,4 @@
++import { canonicalDigest } from "../../persistence/jcs.js";
+ import type { ValidationIssue, ValidationResult } from "../index.js";
+ import { BudgetExceeded, DEFAULT_WORK_LIMIT, workBudget } from "./budget.js";
+ import { ruleIssue, unwrap, validateCanonicalRecord, type CanonicalRecord, type RecordType } from "./records.js";
+@@ -362,6 +363,25 @@ export function validateRecordSet(value: unknown, options: RecordSetOptions = {}
+         const known = refer("manifest/manifestId", manifestId, "package-manifest");
+         const manifest = pin("manifest/manifestRevisionId", manifestRevisionId, "package-manifest",
+           known ? manifestId : undefined);
++        if (record.recordType === "intake-disposition" && record.schemaVersion === "2") {
++          const hashes: string[] = [];
++          const subjects = new Set<string>();
++          let ordinal = 0;
++          for (const [i, id] of record.partRevisionIds!.entries()) {
++            const part = pin(`partRevisionIds/${i}`, id, "package-manifest");
++            if (part?.recordType !== "package-manifest") continue;
++            if (part.basis !== "intake-observed" || manifest?.recordType !== "package-manifest" ||
++                part.sourceId !== manifest.sourceId || subjects.has(part.manifestId) || !part.components.length ||
++                part.components.some(c => c.entryKey !== `file-${++ordinal}`)) {
++              errors.push(ruleIssue(`/${index}/partRevisionIds/${i}`, "consistency", "invalid intake manifest part"));
++            }
++            subjects.add(part.manifestId);
++            hashes.push(canonicalDigest(part));
++          }
++          if (canonicalDigest(hashes) !== record.partsDigest) {
++            errors.push(ruleIssue(`/${index}/partsDigest`, "consistency", "ordered manifest digest mismatch"));
++          }
++        }
+         if (manifest?.recordType === "package-manifest" && manifest.basis !== "intake-observed") {
+           errors.push(ruleIssue(`/${index}/manifest/manifestRevisionId`, "consistency",
+             "must pin an intake-observed manifest revision", { basis: manifest.basis }));
+diff --git a/src/intake/input.ts b/src/intake/input.ts
+index 2ba2fba58276e1247356fbcd053774efd8c918f4..0bae49be701e099804ac13ff0ce4a39ebb145c69 100644
+--- a/src/intake/input.ts
++++ b/src/intake/input.ts
+@@ -243,6 +243,7 @@ function fileVisit(
+ ) {
+   let active = true;
+   let opened = false;
++  let source: SizedRandomAccessSource | undefined;
+   let cancelled = false;
+   let iterator: AsyncGenerator<Uint8Array, void> | undefined;
+ 
+@@ -255,6 +256,7 @@ function fileVisit(
+   async function* read(extra?: CancellationToken): AsyncGenerator<Uint8Array, void> {
+     checkpoint(extra);
+     const file = await acquire(item);
++    source = sourceFor(item, file, chunk);
+     try {
+       let position = 0n;
+       while (position < item.size) {
+@@ -268,7 +270,8 @@ function fileVisit(
+       }
+       checkpoint(extra);
+     } finally {
+-      await release(item, file);
++      await source.close();
++      source = undefined;
+     }
+   }
+ 
+@@ -283,6 +286,7 @@ function fileVisit(
+       if (opened) throw new Error("Member already opened");
+       opened = true;
+       return {
++        get source() { return source; },
+         chunks() {
+           checkpoint(extra);
+           if (iterator) throw new Error("Member already streamed");
+diff --git a/src/intake/inspection.ts b/src/intake/inspection.ts
+index 648cd0e339d99a3796fc7d327749e19d5a666011..d3527a4dd3029f2d2d46bfd6bc76aa53d6fe0e54 100644
+--- a/src/intake/inspection.ts
++++ b/src/intake/inspection.ts
+@@ -26,7 +26,7 @@ import { createBoundedHash } from "../verify/sha256.js";
+ import { createGgufScanner, GGUF_SCANNER_VERSION } from "./gguf.js";
+ import { createPickleScanner, PICKLE_SCANNER_VERSION } from "./pickle.js";
+ import { createSafetensorsScanner, SAFETENSORS_SCANNER_VERSION } from "./safetensors.js";
+-import { IntakeError, isIntakeErrorCode, type IntakeErrorCode, type IntakeLimits } from "./policy.js";
++import { IntakeError, isIntakeErrorCode, manifestFits, MAX_INSPECTION_RESULT_BYTES, type IntakeErrorCode, type IntakeLimits } from "./policy.js";
+ import { PathRegistry, validateEntryPath, type ValidatedPath } from "./paths.js";
+ import type {
+   CancellationToken,
+@@ -36,6 +36,7 @@ import type {
+   PickleScanResult,
+   ReadTar,
+   ReadZip,
++  SizedRandomAccessSource,
+   TensorScanResult,
+   WithInput,
+ } from "./ports.js";
+@@ -64,7 +65,7 @@ export type InspectionReason = InspectionReasonCode | IntakeErrorCode;
+  * may be reused on resume only if this string (and hash and policy) match.
+  */
+ export const INSPECTION_SCANNER_VERSION =
+-  `inspection/2;${SAFETENSORS_SCANNER_VERSION};${GGUF_SCANNER_VERSION};${PICKLE_SCANNER_VERSION}`;
++  `inspection/3;${SAFETENSORS_SCANNER_VERSION};${GGUF_SCANNER_VERSION};${PICKLE_SCANNER_VERSION}`;
+ 
+ /** Finding kinds this loop adds itself. Stable; consumers must keep them with `incomplete`. */
+ export const INSPECTION_FINDING_KINDS = Object.freeze({
+@@ -134,7 +135,7 @@ export interface InspectionOutputLimits {
+   readonly maxFindingDetailChars: number;
+   /** Serialized size cap of one `file` event; below the 64 KiB checkpoint bound. Default 48 KiB. */
+   readonly maxFileEventBytes: number;
+-  /** Cap on all `file` events together. Default 64 MiB (200k default entries at ~320 B each). */
++  /** Cap on all `file` events together. Default 512 MiB including escaped paths. */
+   readonly maxRetainedOutputBytes: number;
+   /** A progress event is sent once this many bytes passed since the last one... Default 64 MiB. */
+   readonly progressIntervalBytes: number;
+@@ -147,7 +148,7 @@ export const DEFAULT_INSPECTION_OUTPUT_LIMITS: InspectionOutputLimits = Object.f
+   maxFindingKindChars: 64,
+   maxFindingDetailChars: 8192,
+   maxFileEventBytes: 48 * 1024,
+-  maxRetainedOutputBytes: 64 * 1024 * 1024,
++  maxRetainedOutputBytes: MAX_INSPECTION_RESULT_BYTES,
+   progressIntervalBytes: 64 * 1024 * 1024,
+   progressIntervalMs: 250,
+ });
+@@ -435,6 +436,9 @@ export async function inspectPackage(deps: InspectionDeps, request: InspectionRe
+     if (typeof request.inputPath !== "string" || request.inputPath.length === 0 || request.inputPath.includes("\u0000")) {
+       throw new InspectionFailure("inspection/invalid-input");
+     }
++    if (!manifestFits(limits)) {
++      throw new IntakeError("intake/result-too-large", "Manifest capacity exceeded before hashing", {});
++    }
+     await deps.withInput(request.inputPath, limits, async (handle) => {
+       token?.throwIfCancelled();
+       let members: AsyncIterable<IntakeMember>;
+@@ -502,6 +506,66 @@ export async function inspectPackage(deps: InspectionDeps, request: InspectionRe
+   await emit(reason === undefined ? { type: "end", outcome: "observed" } : { type: "end", outcome: "rejected", reason });
+ }
+ 
++// ZIP metadata needs seeks. Directory streams lend their pinned descriptor
++// during the hash pass. Never recurse into another archive inside a checkpoint.
++async function scanTorch(deps: InspectionDeps, source: SizedRandomAccessSource, limits: IntakeLimits,
++  out: InspectionOutputLimits, token?: CancellationToken): Promise<MergedFindings> {
++  const merged: MergedFindings = { observations: [], summaries: [], incomplete: false };
++  let scanned = 0;
++  let remaining = limits.maxPickleScanBytes;
++  let memberPath = "";
++  try {
++    for await (const inner of deps.readZip(source, limits, token)) {
++      if (inner.kind === "directory") continue;
++      memberPath = inner.path.normalized;
++      const iterator = inner.openStream!(token).chunks()[Symbol.asyncIterator]();
++      const head: Uint8Array[] = [];
++      let size = 0;
++      while (size < SNIFF_BYTES) {
++        const chunk = await iterator.next();
++        if (chunk.done) break;
++        head.push(chunk.value);
++        size += chunk.value.length;
++      }
++      const prefix = Buffer.concat(head, Math.min(size, SNIFF_BYTES));
++      const nested = containerMagic(prefix) || isZipMagic(prefix) || CONTAINER_EXTENSIONS.includes(extensionOf(memberPath));
++      const pickle = !nested && (PICKLE_EXTENSIONS.has(extensionOf(memberPath)) || isPickleMagic(prefix));
++      const scanner = pickle && remaining > 0n
++        ? deps.createPickleScanner(inner, { ...limits, maxPickleScanBytes: remaining }, token) : undefined;
++      // Drain even non-pickle members for CRC, length and inflation checks.
++      for await (const chunk of withPrefix(head, iterator)) scanner?.push(chunk);
++      if (scanner) {
++        const result = scanner.finish();
++        remaining -= result.scannedBytes;
++        scanned++;
++        const facts = mergeResultFindings(result, "pickle");
++        merged.incomplete ||= facts.incomplete;
++        for (const fact of [...facts.observations, ...facts.summaries]) {
++          if (merged.observations.length >= out.maxFindingsPerFile) { merged.incomplete = true; break; }
++          merged.observations.push({ kind: fact.kind, detail: JSON.stringify({ member: memberPath, detail: fact.detail }) });
++        }
++      } else if (nested || pickle) {
++        merged.incomplete = true;
++        if (merged.summaries.length < out.maxFindingsPerFile) {
++          merged.summaries.push({ kind: INSPECTION_FINDING_KINDS.nestedUnscanned, detail: memberPath });
++        }
++      }
++    }
++  } catch (error) {
++    token?.throwIfCancelled();
++    const reason = reasonOf(error, token);
++    if (reason === "intake/input-changed") throw error;
++    merged.incomplete = true;
++    merged.summaries.push({ kind: INSPECTION_FINDING_KINDS.nestedUnscanned,
++      detail: JSON.stringify({ member: memberPath, reason }) });
++  }
++  if (!scanned) {
++    merged.incomplete = true;
++    merged.summaries.push({ kind: INSPECTION_FINDING_KINDS.nestedUnscanned, detail: "No pickle scanned" });
++  }
++  return merged;
++}
++
+ async function inspectFile(
+   deps: InspectionDeps,
+   member: IntakeMember,
+@@ -553,6 +617,8 @@ async function inspectFile(
+     } catch (error) {
+       throw scannerFailure(error, token);
+     }
++    const torch = klass === "torch-zip" && stream.source
++      ? await scanTorch(deps, stream.source, limits, out, token) : undefined;
+     scannerOpen = scanner !== undefined;
+     phase = klass === "pickle" ? "pickle-scan" : scanner !== undefined ? "header-scan" : "hashing";
+ 
+@@ -615,6 +681,8 @@ async function inspectFile(
+       } catch {
+         throw new InspectionFailure("inspection/scanner-failed");
+       }
++    } else if (torch) {
++      merged = torch;
+     } else if (klass === "torch-zip") {
+       merged.incomplete = true;
+       merged.summaries.push({
+diff --git a/src/intake/policy.ts b/src/intake/policy.ts
+index 85b82fbf05c7670be1936ef255dac52a6bba6922..cfabd2192460c0ba27a050d26a53b8656a0899f3 100644
+--- a/src/intake/policy.ts
++++ b/src/intake/policy.ts
+@@ -144,8 +144,16 @@ export interface ByteScaledBudget {
+   readonly maxMs: number;
+ }
+ 
++// Separate from the 1 MiB per-frame limit. Reserve for JSON escapes in
++// every path and the constant-size fields of each file measurement.
++export const MAX_INSPECTION_RESULT_BYTES = 512 * 1024 * 1024;
++export function manifestFits(limits: IntakeLimits): boolean {
++  const names = Math.min(limits.maxEntries * limits.maxPathBytes, Number(limits.maxMetadataBytes));
++  return 6 * names + 512 * limits.maxEntries <= MAX_INSPECTION_RESULT_BYTES;
++}
++
+ const MAX_TIMER_MS = 2 ** 31 - 1; // Larger Node delays become one millisecond.
+-const MAX_ENTRIES = 10_000; // One private progress row per file at most.
++const MAX_ENTRIES = 100_000; // One private progress row per file at most.
+ 
+ function assertInteger(name: string, value: number, max = Number.MAX_SAFE_INTEGER, min = 1): void {
+   if (!Number.isSafeInteger(value) || value < min || value > max) {
+@@ -187,7 +195,7 @@ export function assertValidLimits(limits: IntakeLimits): void {
+   assertInteger("maxEntries", limits.maxEntries, MAX_ENTRIES);
+   assertPositiveBigint("smallFileBytes", limits.smallFileBytes);
+   // 0 is a valid, deny-by-default value: no small file is tolerated at all.
+-  assertInteger("maxSmallFiles", limits.maxSmallFiles, MAX_ENTRIES, 0);
++  assertInteger("maxSmallFiles", limits.maxSmallFiles, 10_000, 0);
+   assertPositiveBigint("maxMetadataBytes", limits.maxMetadataBytes);
+   assertPositiveBigint("maxParsedHeaderBytes", limits.maxParsedHeaderBytes);
+   assertPositiveBigint("maxPickleScanBytes", limits.maxPickleScanBytes);
+@@ -207,8 +215,8 @@ export function assertValidLimits(limits: IntakeLimits): void {
+ 
+ /**
+  * Count directories against the progress capacity too, conservatively bounding
+- * traversal. Reserve a tighter count for cheap-to-create tiny files. Neither
+- * count guarantees a fit in Job 3's 256 KiB manifest; projection checks encoding.
++ * traversal. Reserve a tighter count for cheap-to-create tiny files. The
++ * manifest projection packs components by their canonical byte cost.
+  * Wall clock: five minutes for startup and per-entry work, plus streaming at
+  * 50 000 bytes/ms (50 MB/s) end to end, including hashing and decoding. A 1 TiB
+  * file then needs 22 290 233 ms (about 6.2 hours) and a 4 TiB package needs
+@@ -223,7 +231,7 @@ export function assertValidLimits(limits: IntakeLimits): void {
+ export const DEFAULT_INTAKE_LIMITS: IntakeLimits = Object.freeze({
+   maxFileBytes: TiB,
+   maxPackageBytes: 4n * TiB,
+-  maxEntries: MAX_ENTRIES,
++  maxEntries: 10_000,
+   smallFileBytes: 4n * KiB,
+   maxSmallFiles: 5_000,
+   maxMetadataBytes: 64n * MiB,
+diff --git a/src/intake/ports.ts b/src/intake/ports.ts
+index 51a1e3c87446a15a9bccfff70e9c63fc25388e94..03bdbebd35f97741c6e9653d7cf8aab0c9df87b2 100644
+--- a/src/intake/ports.ts
++++ b/src/intake/ports.ts
+@@ -44,6 +44,8 @@ export interface SizedRandomAccessSource {
+ 
+ /** A sequential, bounded-chunk byte stream, such as one tar/zip member being hashed or scanned. */
+ export interface BoundedByteStream {
++  /** Borrow the pinned directory file while its chunk iterator is active. */
++  readonly source?: SizedRandomAccessSource;
+   /** Yields chunks no larger than the configured `maxReadChunkBytes`. Throws if the source grows or shrinks mid-read. */
+   chunks(): AsyncIterable<Uint8Array>;
+   cancel(reason?: unknown): Promise<void>;
+diff --git a/src/intake/process-protocol.ts b/src/intake/process-protocol.ts
+index 9edf415d4bb901e8429b00cff3b7f2b6edf46b33..f1c058c4d8166e23e73adbbd0a9c84238c3f43b9 100644
+--- a/src/intake/process-protocol.ts
++++ b/src/intake/process-protocol.ts
+@@ -9,7 +9,7 @@
+ 
+ import { createHash } from "node:crypto";
+ import {
+-  INTAKE_ERROR_CODES, assertValidLimits, createPackageAccounting, isIntakeErrorCode,
++  INTAKE_ERROR_CODES, MAX_INSPECTION_RESULT_BYTES, assertValidLimits, createPackageAccounting, isIntakeErrorCode,
+   type ByteScaledBudget, type IntakeErrorCode, type IntakeLimits,
+ } from "./policy.js";
+ import { validateEntryPath } from "./paths.js";
+@@ -20,7 +20,7 @@ export const INSPECTION_WIRE_LIMITS = Object.freeze({
+   /** Encoded bytes of one frame, and so the most the parent ever buffers for one. */
+   maxFrameBytes: 1_048_576,
+   /** All file results of one inspection together, as JSON: the inspection's own output cap. */
+-  maxResultBytes: 67_108_864,
++  maxResultBytes: MAX_INSPECTION_RESULT_BYTES,
+   maxFindingsPerFile: 4096,
+   /** UTF-16 code units. */
+   maxFindingKindLength: 256,
+diff --git a/src/intake/projection.ts b/src/intake/projection.ts
+index c0de4f7fe67a67c69e6af6e1adcb87e93aa09e58..ef936f860b2077b3b164ee52a6b8131318e7a682 100644
+--- a/src/intake/projection.ts
++++ b/src/intake/projection.ts
+@@ -1,3 +1,5 @@
++import { MAX_MANIFEST_PARTS } from "../contracts/canonical/manifest-limits.js";
++import { canonicalDigest } from "../persistence/jcs.js";
+ import { randomUUID } from "node:crypto";
+ import { SUPPORTED_ALGORITHM } from "../contracts/index.js";
+ import { validateFinding, type Finding, type FindingId } from "../contracts/canonical/finding.js";
+@@ -23,6 +25,8 @@ export interface CompletedFile {
+ 
+ export type ProjectionInput = {
+   readonly files: readonly CompletedFile[];
++  /** A rejected result may retain measurements when the scanner facts overflow. */
++  readonly measurementsOnly?: boolean;
+   readonly scannerVersion: string;
+   readonly policyDigest: string;
+   readonly timestamp: string;
+@@ -41,7 +45,10 @@ interface Envelope {
+   manifest: { manifestId: ManifestId; manifestRevisionId: RevisionId };
+ }
+ 
+-export interface DispositionRecord extends Envelope {
++export interface DispositionRecord extends Omit<Envelope, "schemaVersion"> {
++  schemaVersion: "1" | "2";
++  partRevisionIds?: RevisionId[];
++  partsDigest?: string;
+   recordType: "intake-disposition";
+   intakeId: `urn:tessera:intake:${string}`;
+   status: { schemaVersion: "1"; intakeDisposition: IntakeDisposition };
+@@ -60,6 +67,8 @@ export interface IntakeProjection {
+   publicRecords: [SourceRecord, PackageManifestRecord, DispositionRecord, ...FindingRecord[]];
+   sealed: { releaseAt: string; payload: FindingRecord }[];
+   overflow: boolean;
++  /** Continuations, in order after publicRecords[1]. */
++  continuations?: PackageManifestRecord[];
+ }
+ 
+ function id<K extends string>(kind: K): `urn:tessera:${K}:${string}` {
+@@ -90,7 +99,8 @@ function pick(limits: ProjectionInput["intakeLimits"]): Partial<IntakeLimits> {
+ export function projectIntake(input: ProjectionInput, overrides: Partial<PersistenceLimits> = {}): IntakeProjection {
+   const limits = resolveLimits(overrides);
+   const { scannerVersion, policyDigest, timestamp, embargoUntil, operationRef } = input;
+-  if (!Array.isArray(input.files) || !instant(timestamp) ||
++  if ((input.measurementsOnly && (input.outcome !== "rejected" || input.reasonCode !== "intake/result-too-large")) ||
++      !Array.isArray(input.files) || !instant(timestamp) ||
+       (embargoUntil !== undefined && !instant(embargoUntil)) ||
+       (operationRef !== undefined && (typeof operationRef !== "string" || !OPERATION_REF_PATTERN.test(operationRef))) ||
+       typeof scannerVersion !== "string" || !OPERATION_REF_PATTERN.test(scannerVersion) || !digest(policyDigest) ||
+@@ -159,13 +169,17 @@ function build(input: ProjectionInput, limits: PersistenceLimits, overflow: bool
+     records: [...publicRecords], expectedHeads, evidenceRef: null,
+   };
+   let total = measureCanonicalBytes(request, limits.maxRequestBytes, limits.maxDepth);
+-  let manifestBytes = checkRecordSize(manifest, limits);
++  const overhead = checkRecordSize(manifest, limits);
++  let manifestBytes = overhead;
++  const parts = [manifest];
++  let part = manifest;
++  let ordinal = 0;
+   if (total > limits.maxRequestBytes) throw new Overflow();
+   const pathLimits = { ...DEFAULT_INTAKE_LIMITS, ...pick(input.intakeLimits) };
+   const registry = new PathRegistry();
+   for (const file of files) {
+     if (!Array.isArray(file.findings) || typeof file.incomplete !== "boolean") throw new TypeError("Invalid scan");
+-    count += file.findings.length + Number(file.incomplete);
++    if (!input.measurementsOnly) count += file.findings.length + Number(file.incomplete);
+     if (count > limits.maxRecordsPerOperation) throw new Overflow();
+     if (typeof file.path !== "string" || file.path.length > pathLimits.maxPathBytes ||
+         !file.path.isWellFormed() || file.path.includes("\0") ||
+@@ -174,20 +188,31 @@ function build(input: ProjectionInput, limits: PersistenceLimits, overflow: bool
+     registry.register(validateEntryPath(pathLimits, file.path));
+     // Job 2 has no component byteLength property. Preserve it as a decimal relationship.
+     const component: ManifestComponent = {
+-      entryKey: `file-${manifest.components.length + 1}`,
++      entryKey: `file-${++ordinal}`,
+       reference: { kind: "unresolved", description: `File ${file.path}` },
+       relationship: `byteLength=${file.size}`, sourceId: source.sourceId,
+       role: "other", requirement: "unknown", presence: "present", basis: "observed",
+       fingerprints: [{ algorithm: SUPPORTED_ALGORITHM, digest: file.sha256 }],
+     };
+-    const delta = measureCanonicalBytes(component, limits.maxRecordBytes, limits.maxDepth) +
+-      Number(manifest.components.length > 0);
+-    manifestBytes += delta;
+-    total += delta;
+-    if (manifestBytes > limits.maxRecordBytes || total > limits.maxRequestBytes) throw new Overflow();
+-    manifest.components.push(component);
++    const bytes = measureCanonicalBytes(component, limits.maxRecordBytes, limits.maxDepth);
++    if (manifestBytes + bytes + Number(part.components.length > 0) > limits.maxRecordBytes) {
++      if (!part.components.length || overhead + bytes > limits.maxRecordBytes ||
++          parts.length >= Math.min(MAX_MANIFEST_PARTS, limits.maxValidationRecords - count)) throw new Overflow();
++      part = { ...manifest, manifestId: id("manifest"), revisionId: id("revision"), components: [] };
++      parts.push(part);
++      manifestBytes = overhead;
++    }
++    manifestBytes += bytes + Number(part.components.length > 0);
++    part.components.push(component);
++  }
++  for (const page of parts) parsePackageManifestRecord(page);
++  if (parts.length > 1) {
++    disposition.schemaVersion = "2";
++    disposition.partRevisionIds = parts.map(page => page.revisionId);
++    disposition.partsDigest = canonicalDigest(parts.map(page => canonicalDigest(page)));
+   }
+-  parsePackageManifestRecord(manifest);
++  total = measureCanonicalBytes(request, limits.maxRequestBytes, limits.maxDepth);
++  if (total > limits.maxRequestBytes) throw new Overflow();
+ 
+   function add(conclusion: string, coverage: string, incomplete = false): void {
+     const findingId = id("finding");
+@@ -221,7 +246,8 @@ function build(input: ProjectionInput, limits: PersistenceLimits, overflow: bool
+   }
+ 
+   for (const [i, file] of files.entries()) {
+-    const coverage = `entry ${manifest.components[i].entryKey}, ${file.size} bytes, SHA-256 ${file.sha256}`;
++    if (input.measurementsOnly) break;
++    const coverage = `entry file-${i + 1}, ${file.size} bytes, SHA-256 ${file.sha256}`;
+     for (const { kind, detail } of file.findings) {
+       if (typeof kind !== "string" || typeof detail !== "string") throw new TypeError("Invalid scanner fact");
+       // The raw JSON is a lower bound before quoting it inside the conclusion.
+@@ -235,9 +261,10 @@ function build(input: ProjectionInput, limits: PersistenceLimits, overflow: bool
+   }
+   if (packageFinding) {
+     add(overflow ? "Persistence limits exceeded. File observations omitted." :
++      input.measurementsOnly ? "Inspection rejected with code intake/result-too-large. Scanner findings omitted." :
+       input.outcome === "rejected" ? `Inspection rejected with code ${input.reasonCode}.` :
+         "No completed file measurements were reported.", `${files.length} completed files listed`, true);
+   }
+   checkWriteRequest(request, limits);
+-  return { publicRecords, sealed, overflow };
++  return { publicRecords, sealed, overflow, ...(parts.length > 1 ? { continuations: parts.slice(1) } : {}) };
+ }
+diff --git a/src/intake/publication.ts b/src/intake/publication.ts
+index c162eb4d5d510606398ea332534efae1b6adf7e9..f6054bf07c64dbd26518da9bf7a6de6ead6d364b 100644
+--- a/src/intake/publication.ts
++++ b/src/intake/publication.ts
+@@ -181,10 +181,42 @@ export function createIntakePublication(options: IntakePublicationOptions): Inta
+             await sealIntakeFinding(tx, { sealId: row.payload.findingId, operationRef: ref!, payload: row.payload,
+               sealedAt: now, releaseAt: row.releaseAt, requestDigest: digest, owner: given.owner, fence: given.fence });
+           }
+-          const applied = await applyIntakeCreate(tx, write, {
+-            authorizer, actor, capability, action: ACTION, identity, limits, workLimit,
+-            clock: () => instant(clock(), now),
+-          });
++          // A single commit boundary hides every prefix, including its ledger
++          // entries. Each create still passes Job 3 validation independently.
++          let last = now;
++          let renewed = now;
++          const options = { authorizer, actor, capability, action: ACTION, identity, limits, workLimit,
++            clock: () => last = instant(clock(), last) } as const;
++          const [source, first, disposition, ...findings] = given.projection.publicRecords;
++          const pages = given.projection.continuations ?? [];
++          if (pages.length || disposition.schemaVersion === "2") {
++            const all = [first, ...pages];
++            if (disposition.schemaVersion !== "2" || pages.length === 0 ||
++                disposition.partRevisionIds?.length !== all.length ||
++                all.some((page, i) => page.recordType !== "package-manifest" ||
++                  page.revisionId !== disposition.partRevisionIds![i] || page.sourceId !== source.sourceId)) {
++              throw new PersistenceError("invalid-record", "Invalid manifest pins");
++            }
++            for (const [i, page] of all.entries()) {
++              const records = i === 0 ? [source, page] : [page];
++              await applyIntakeCreate(tx, {
++                operationRef: "part:" + canonicalDigest([ref, page.revisionId]),
++                type: "records.create", records, evidenceRef: null,
++                expectedHeads: { ...(i === 0 ? { [source.sourceId]: null } : {}), [page.manifestId]: null },
++              }, options);
++              // A long publication can span multiple lease periods. Renew
++              // under the same writer fence, never after expiry.
++              if (Date.parse(last) - Date.parse(renewed) >= 20_000) {
++                await claimIntake.lease.renew(tx, { operationRef: ref!, requestDigest: digest,
++                  owner: given.owner, fence: given.fence, at: last });
++                renewed = last;
++              }
++            }
++            write.records = [...findings, disposition];
++            delete write.expectedHeads[source.sourceId];
++            delete write.expectedHeads[first.manifestId];
++          }
++          const applied = await applyIntakeCreate(tx, write, options);
+           committed = true;
+           await claimIntake.lease.settle(tx, { operationRef: ref!, requestDigest: digest, owner: given.owner,
+             fence: given.fence, at: applied.receipt.committedAt, receiptDigest: canonicalDigest(applied.receipt) });
+diff --git a/src/intake/safetensors.ts b/src/intake/safetensors.ts
+index 87bf23c9f630949486e9c66b781553ef6398c273..11c417aeaf7bb27dbd22b9a5a7e746b14330980f 100644
+--- a/src/intake/safetensors.ts
++++ b/src/intake/safetensors.ts
+@@ -26,7 +26,7 @@ export const SAFETENSORS_SCANNER_VERSION = "safetensors-header/1";
+ const MAX_HEADER_BYTES = 64n * 1024n * 1024n;
+ const MAX_STRING_BYTES = 64 * 1024;
+ const MAX_DECODED_UNITS = 4 * 1024 * 1024;
+-// Equal to the policy's hard maxEntries ceiling; a lower configured maxEntries lowers it further.
++// Independent tensor property cap; a lower configured maxEntries lowers it further.
+ const MAX_PROPERTIES = 10_000;
+ const MAX_RANK = 32;
+ const MAX_DIMENSIONS = 262_144;
+diff --git a/src/intake/service.ts b/src/intake/service.ts
+index ccd882e75edecc066d47399849441ccf788d83c1..9aebc832c73f0c051c46cc04b0971d8bbc1a260c 100644
+--- a/src/intake/service.ts
++++ b/src/intake/service.ts
+@@ -31,7 +31,7 @@ import {
+ } from "./identity.js";
+ import { claimIntake, intakeClaim, intakeProgress, type IntakeFileProgress } from "../persistence/intake-state.js";
+ import {
+-  assertValidLimits, DEFAULT_INTAKE_LIMITS, type ByteScaledBudget, type IntakeErrorCode, type IntakeLimits,
++  assertValidLimits, DEFAULT_INTAKE_LIMITS, manifestFits, type ByteScaledBudget, type IntakeErrorCode, type IntakeLimits,
+ } from "./policy.js";
+ import { createProcessIsolationRunner, defaultInspectionBudgets } from "./process.js";
+ import { projectIntake, type CompletedFile } from "./projection.js";
+@@ -261,6 +261,9 @@ export function createIntakeService(options: IntakeServiceOptions): IntakeServic
+       ));
+       if (already !== null) return { status: "succeeded", operationRef: ref, replayed: true, receipt: already };
+ 
++      if (!manifestFits(bound.limits)) {
++        throw new PersistenceError("limit-exceeded", "intake/result-too-large: manifest policy exceeds reporting capacity");
++      }
+       const active = running.get(ref);
+       if (active) {
+         if (active.digest !== digest) throw new PersistenceError("operation-ref-reused", "Different intake request");
+@@ -301,7 +304,15 @@ export function createIntakeService(options: IntakeServiceOptions): IntakeServic
+       const projectionInput = projectionInputOf(
+         session.files, session.disposition, session.reason, bound, ref, given.embargo, instant(bound.clock()),
+       );
+-      const projection = projectIntake(projectionInput);
++      let projection = projectIntake(projectionInput);
++      if (projection.overflow && projectionInput.files.length) {
++        // Finding volume is data-dependent. A compact rejection must still
++        // bind every completed measurement even if the facts cannot fit.
++        projection = projectIntake({
++          ...projectionInput, outcome: "rejected", reasonCode: "intake/result-too-large",
++          measurementsOnly: true,
++        });
++      }
+       const published = await publication.publish(actor, capability, {
+         operationRef: ref, path: given.path, scannerVersion: bound.scannerVersion, policyDigest: bound.policyDigest,
+         ...(given.totalBytes === undefined ? {} : { totalBytes: given.totalBytes }),
+diff --git a/src/persistence/contracts.ts b/src/persistence/contracts.ts
+index ace8f5332a4b717afe770195cab762cd397cf64e..f9ac11842f1654bf65b57b49f2456221258ca91d 100644
+--- a/src/persistence/contracts.ts
++++ b/src/persistence/contracts.ts
+@@ -462,7 +462,7 @@ export interface DiscoveryPage<T> {
+ }
+ 
+ /** Point lookups also return a page, with zero or one item and no continuation. */
+-export type DiscoveryResult = DiscoveryPage<StoredRevision> | DiscoveryPage<DiscoveryLink>;
++export type DiscoveryResult = DiscoveryPage<StoredRevision & { readonly manifestParts?: readonly StoredRevision[] }> | DiscoveryPage<DiscoveryLink>;
+ 
+ export interface MemoryStoreOptions {
+   /** For an archive snapshot, label the initial load with its last operation's committedAt. */
+diff --git a/src/persistence/discovery.ts b/src/persistence/discovery.ts
+index d76e43bf1676abe2ee7c8c911b3ccef0c1702147..38b958fb7722b8c0c8e837da1f72281ef9476ea1 100644
+--- a/src/persistence/discovery.ts
++++ b/src/persistence/discovery.ts
+@@ -1,4 +1,5 @@
+ /** Shared query validation, key projection and exclusive keyset pagination. */
++import { readParts } from "./manifest-parts.js";
+ import { isProxy } from "node:util/types";
+ import {
+   DEFAULT_DISCOVERY_PAGE, MAX_DISCOVERY_PAGE, PersistenceError, SUBJECT_FIELDS,
+@@ -163,5 +164,12 @@ export function projectDiscovery(row: StoredRevision): DiscoveryProjection {
+ /** Grant-free read inside a snapshot. Never substitute a full scan on older stores. */
+ export async function discover(reader: StoreReader, query: DiscoveryQuery): Promise<DiscoveryResult> {
+   if (!reader.discover) throw new PersistenceError("unavailable", "Discovery is unavailable on this store");
+-  return reader.discover(query);
++  const result = await reader.discover(query);
++  const items = [];
++  for (const item of result.items) {
++    if ("record" in item && item.record?.recordType === "intake-disposition" && item.record.schemaVersion === "2") {
++      items.push({ ...item, manifestParts: await readParts(reader, item.record) });
++    } else items.push(item);
++  }
++  return { ...result, items } as DiscoveryResult;
+ }
+diff --git a/src/persistence/export.ts b/src/persistence/export.ts
+index d6d59831362699acb8462a18cf2f603e9826b8a8..da5033c1082a45bb71ebde34ea0f9425d41f782b 100644
+--- a/src/persistence/export.ts
++++ b/src/persistence/export.ts
+@@ -1,3 +1,4 @@
++import { verifyParts } from "./manifest-parts.js";
+ import { createHash } from "node:crypto";
+ import { constants } from "node:fs";
+ import { open, opendir, writeFile } from "node:fs/promises";
+@@ -169,6 +170,12 @@ export function readArchive(archive: Archive, overrides?: Partial<Limits>): Arch
+     const [rev, ops, history] = manifest.files;
+     const revisions = rows<StoredRevision>(files[rev.name], rev, limits);
+     requireValid(verifyRevisions(revisions, limits) === manifest.counts.subjects);
++    const index = new Map(revisions.map(row => [row.revisionId, row]));
++    for (const { record } of revisions) {
++      if (record.recordType === "intake-disposition" && record.schemaVersion === "2") {
++        verifyParts(record, record.partRevisionIds!.map(id => index.get(id)));
++      }
++    }
+     const operations = rows<LedgerEntry>(files[ops.name], ops, limits);
+     const events = rows<HistoryEvent>(files[history.name], history, limits);
+     const contents = { manifest, revisions, operations, events };
+diff --git a/src/persistence/intake-state.ts b/src/persistence/intake-state.ts
+index 437d5f49bb864f9073191d30e39ff70f7ce07910..2f8266fd5053f22c7b517cec5eae41ba30689cf4 100644
+--- a/src/persistence/intake-state.ts
++++ b/src/persistence/intake-state.ts
+@@ -32,8 +32,8 @@ import { canonicalize, sha256Hex } from "./jcs.js";
+  * sealed payloads one transaction may take out.
+  */
+ export const INTAKE_STATE_LIMITS = Object.freeze({
+-  /** Progress rows, and separately checkpoint rows, per claim. Equals MAX_PAGE, the largest page the store hands out. */
+-  maxFilesPerClaim: 10_000,
++  /** Progress rows, and separately checkpoint rows, per claim. Independent of public pagination. */
++  maxFilesPerClaim: 100_000,
+   /** UTF-8 bytes of a file path; PATH_MAX on the platforms intake runs on. */
+   maxPathBytes: 4096,
+   /** Canonical JSON bytes of one checkpoint result. */
+@@ -906,7 +906,7 @@ interface MemorySeal {
+ export interface MemoryIntakeState {
+   readonly claims: Map<string, string>;
+   /** kind, U+0000, operationRef to (pathKey to text). */
+-  readonly files: Map<string, Map<string, string>>;
++  readonly files: Map<string, { size: number; buckets: Map<string, Map<string, string>> }>;
+   readonly seals: Map<string, MemorySeal>;
+ }
+ 
+@@ -915,7 +915,7 @@ export const emptyMemoryIntakeState = (): MemoryIntakeState => ({ claims: new Ma
+ /** The staged copy a transaction writes to. Values are immutable strings and frozen entries. */
+ export const copyMemoryIntakeState = (state: MemoryIntakeState): MemoryIntakeState => ({
+   claims: new Map(state.claims),
+-  files: new Map(Array.from(state.files, ([key, inner]) => [key, new Map(inner)])),
++  files: new Map(state.files),
+   seals: new Map(state.seals),
+ });
+ 
+@@ -940,14 +940,22 @@ export function memoryIntakeBackend(read: () => MemoryIntakeState, write?: () =>
+       staged().claims.set(operationRef, text);
+     },
+     async file(kind, operationRef, key) {
+-      return read().files.get(fileGroup(kind, operationRef))?.get(key) ?? null;
++      return read().files.get(fileGroup(kind, operationRef))?.buckets.get(key.slice(0, 2))?.get(key) ?? null;
+     },
+     async putFile(kind, operationRef, key, text) {
+       const { files } = staged();
+       const group = fileGroup(kind, operationRef);
+-      let inner = files.get(group);
+-      if (inner === undefined) files.set(group, inner = new Map());
+-      inner.set(key, text);
++      // Path keys are SHA-256. Copy just one bucket on write so each
++      // progress transaction retains snapshot isolation without cloning
++      // every preceding progress and checkpoint row.
++      const prior = files.get(group);
++      const buckets = new Map(prior?.buckets);
++      const prefix = key.slice(0, 2);
++      const bucket = new Map(buckets.get(prefix));
++      const size = (prior?.size ?? 0) + Number(!bucket.has(key));
++      bucket.set(key, text);
++      buckets.set(prefix, bucket);
++      files.set(group, { size, buckets });
+     },
+     async countFiles(kind, operationRef) {
+       return read().files.get(fileGroup(kind, operationRef))?.size ?? 0;
+@@ -955,7 +963,10 @@ export function memoryIntakeBackend(read: () => MemoryIntakeState, write?: () =>
+     async listFiles(kind, operationRef, limit) {
+       const inner = read().files.get(fileGroup(kind, operationRef));
+       if (inner === undefined) return [];
+-      return [...inner.keys()].sort(ascending).slice(0, limit).map((key) => inner.get(key)!);
++      return [...inner.buckets.keys()].sort(ascending).flatMap(prefix => {
++        const bucket = inner.buckets.get(prefix)!;
++        return [...bucket.keys()].sort(ascending).map(key => bucket.get(key)!);
++      }).slice(0, limit);
+     },
+     async clearFiles(operationRef) {
+       const { files } = staged();
+diff --git a/src/persistence/manifest-parts.ts b/src/persistence/manifest-parts.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ba2edb1869bc3b02154656ae814a5df3e6c10b3
+--- /dev/null
++++ b/src/persistence/manifest-parts.ts
+@@ -0,0 +1,40 @@
++import { PersistenceError, type CanonicalRecord, type StoredRevision, type StoreReader } from "./contracts.js";
++import { canonicalDigest } from "./jcs.js";
++
++type Disposition = Extract<CanonicalRecord, { recordType: "intake-disposition" }>;
++
++export function verifyParts(record: Disposition, parts: readonly (StoredRevision | null | undefined)[]) {
++  const subjects = new Set<string>();
++  const hashes: string[] = [];
++  let ordinal = 0;
++  const first = parts[0]?.record;
++  if (first?.recordType !== "package-manifest" || !record.partRevisionIds || parts.length < 2 || parts.length !== record.partRevisionIds.length ||
++      record.partRevisionIds[0] !== record.manifest.manifestRevisionId) {
++    throw new PersistenceError("incomplete", "Invalid manifest pins");
++  }
++  for (const [i, row] of parts.entries()) {
++    const part = row?.record;
++    if (!row || part?.recordType !== "package-manifest" || part.basis !== "intake-observed" ||
++        row.revisionId !== record.partRevisionIds[i] || part.revisionId !== row.revisionId ||
++        part.sourceId !== first.sourceId || row.subjectId !== part.manifestId || subjects.has(part.manifestId) ||
++        (!i && part.manifestId !== record.manifest.manifestId) ||
++        !part.components.length || part.components.some(c => c.entryKey !== `file-${++ordinal}`) ||
++        canonicalDigest(part) !== row.sha256) {
++      throw new PersistenceError("incomplete", "Missing or invalid manifest part");
++    }
++    subjects.add(part.manifestId);
++    hashes.push(row.sha256);
++  }
++  if (canonicalDigest(hashes) !== record.partsDigest) throw new PersistenceError("incomplete", "Manifest digest mismatch");
++}
++
++export async function readParts(reader: StoreReader, disposition: Disposition): Promise<StoredRevision[]> {
++  const parts: StoredRevision[] = [];
++  for (const id of disposition.partRevisionIds ?? []) {
++    const row = await reader.revision(id);
++    if (!row) throw new PersistenceError("incomplete", "Missing manifest part");
++    parts.push(row);
++  }
++  verifyParts(disposition, parts);
++  return parts;
++}
+diff --git a/src/persistence/operations.ts b/src/persistence/operations.ts
+index 5a0868f1731e1f6dd747e86b13a5805ab051d3d5..0c846397509a048dfbd47377f606d234ba5e8045 100644
+--- a/src/persistence/operations.ts
++++ b/src/persistence/operations.ts
+@@ -11,6 +11,7 @@ import {
+ } from "./contracts.js";
+ import { canonicalDigest, canonicalize } from "./jcs.js";
+ import { checkWriteRequest, resolveLimits, type PersistenceLimits } from "./limits.js";
++import { readParts } from "./manifest-parts.js";
+ import { validateWriteSet } from "./validation.js";
+ 
+ type AppliedOperation = Extract<OperationResult, { status: "succeeded" }>;
+@@ -85,7 +86,7 @@ function incomplete(): PersistenceError {
+   return new PersistenceError("incomplete", "Stored operation has incomplete effects");
+ }
+ 
+-async function verified(reader: StoreReader, entry: LedgerEntry): Promise<OperationReceipt> {
++async function verified(reader: StoreReader, entry: LedgerEntry, expand = true): Promise<OperationReceipt> {
+   const { sequence: _, ...receipt } = entry;
+   const { revisions, events, operationRef } = receipt;
+   if (!revisions.length || events.last - events.first + 1 !== revisions.length) throw incomplete();
+@@ -112,6 +113,13 @@ async function verified(reader: StoreReader, entry: LedgerEntry): Promise<Operat
+         || row.sha256 !== canonicalDigest(row.record) || canonicalize(page[j]) !== canonicalize(expected)) {
+         throw incomplete();
+       }
++      if (expand && row.record?.recordType === "intake-disposition" && row.record.schemaVersion === "2") {
++        for (const part of await readParts(reader, row.record)) {
++          const operation = await reader.operation(part.operationRef);
++          if (!operation || !operation.revisions.some(r => r.revisionId === part.revisionId)) throw incomplete();
++          await verified(reader, operation, false);
++        }
++      }
+       records.push(row.record);
+       expectedHeads[target.subjectId] = target.previousRevisionId;
+     }
+diff --git a/src/persistence/references.ts b/src/persistence/references.ts
+index 874f3847b6c0872fef80e37620b67c0f1714a371..0c2c128286478f710ab09b547a93665ddb3eeb81 100644
+--- a/src/persistence/references.ts
++++ b/src/persistence/references.ts
+@@ -136,6 +136,9 @@ export function recordReferences(record: CanonicalRecord): readonly Reference[]
+     case "finding":
+       subject("/manifest/manifestId", record.manifest?.manifestId);
+       revision("/manifest/manifestRevisionId", record.manifest?.manifestRevisionId);
++      if (record.recordType === "intake-disposition" && record.schemaVersion === "2") {
++        each(record.partRevisionIds, (id, i) => revision(`/partRevisionIds/${i}`, id));
++      }
+       // A Finding's links and scope are not pointers. Links may name findings
+       // that are sealed or unknown, and the scope repeats the manifest subject.
+       if (record.recordType === "finding" && record.finding?.assessor?.kind === "source") {
+diff --git a/src/persistence/validation.ts b/src/persistence/validation.ts
+index 5ccdfea4e0be4a5a0bfde01f7130799a9a2b396d..9db6d7b113bf3e9820a1071263dcb0edc114abb3 100644
+--- a/src/persistence/validation.ts
++++ b/src/persistence/validation.ts
+@@ -17,7 +17,7 @@ const subjects = new Set([
+   "artifactId", "artifactIds", "manifestId", "occurrenceId",
+ ]);
+ const pins = new Set([
+-  "previousRevisionId", "manifestRevisionId", "artifactRevisionId", "occurrenceRevisionId",
++  "partRevisionIds", "previousRevisionId", "manifestRevisionId", "artifactRevisionId", "occurrenceRevisionId",
+   "targetRevisionId", "replacementRevisionId", "evidenceRevisionIds",
+ ]);
+ 
+diff --git a/test/intake-child.test.mjs b/test/intake-child.test.mjs
+index aa7337bd3476ac96950fe9ca553c015ce4dccd0d..8d57c91eff35cc567210bd03e828592607f3db47 100644
+--- a/test/intake-child.test.mjs
++++ b/test/intake-child.test.mjs
+@@ -157,6 +157,53 @@ describe("inspection child", { timeout: 300_000 }, () => {
+     assert.ok(builtins.has("node:util/types"));
+   });
+ 
++  test("checkpoint aliases scan stored and deflated pickles with member attribution", async () => {
++    const data = Buffer.from("cos\nsystem\n.");
++    const checkpoint = zip([["net/data.pkl", data], ["net/extra.pickle", Buffer.from("cmath\nsqrt\n."), true],
++      ["net/data/0", Buffer.alloc(20, 1)]]);
++    const { result, files } = await inspect(directory(Object.fromEntries(
++      ["pt", "pth", "ckpt", "bin"].map(ext => ["weights." + ext, checkpoint]))));
++    assert.deepEqual(result, observed);
++    assert.equal(files.length, 4);
++    for (const file of files) {
++      assert.equal(file.sha256, sha256(checkpoint));
++      assert.equal(file.incomplete, false, JSON.stringify(file.findings));
++      const imports = file.findings.filter(f => f.kind === "pickle-import").map(f => JSON.parse(f.detail));
++      assert.deepEqual(imports.map(f => f.member), ["net/data.pkl", "net/extra.pickle"]);
++      assert.match(imports[0].detail, /system/);
++      assert.match(imports[1].detail, /sqrt/);
++    }
++  });
++
++  test("checkpoint bomb, traversal, duplicate, truncation and deeper ZIP cannot claim complete coverage", async () => {
++    const data = Buffer.from("cos\nsystem\n.");
++    const good = ["data.pkl", data];
++    const valid = zip([good]);
++    const damaged = Buffer.from(valid);
++    damaged[30 + good[0].length] ^= 0xff;
++    const cases = {
++      bomb: zip([["data.pkl", Buffer.alloc(200000)]]),
++      traversal: zip([["../data.pkl", data]]),
++      duplicate: zip([good, good]),
++      truncated: zip([good, ["other.pkl", data.subarray(0, -2)]]),
++      damaged, short: valid.subarray(0, -8),
++      nested: zip([good, ["inner.zip", valid]]),
++    };
++    const { result, files } = await inspect(directory(Object.fromEntries(
++      Object.entries(cases).map(([name, bytes]) => [name + ".pt", bytes]))));
++    assert.deepEqual(result, observed);
++    assert.equal(files.length, Object.keys(cases).length);
++    for (const file of files) {
++      assert.equal(file.incomplete, true, file.path);
++      assert.ok(file.findings.length);
++    }
++    for (const [name, reason] of [["bomb", "compression-ratio"], ["traversal", "path-traversal"], ["duplicate", "path-collision"]]) {
++      assert.match(JSON.stringify(files.find(f => f.path === name + ".pt").findings), new RegExp(reason));
++    }
++    const limited = await inspect(directory({ "count.pt": zip([good, ["other.pkl", data]]) }), { policy: { maxEntries: 1 } });
++    assert.match(JSON.stringify(limited.files[0].findings), /too-many-entries/);
++  });
++
+   test("a directory, tar, gzip tar and ZIP of one package give the same files, digests and findings", async () => {
+     const entries = Object.entries(PACKAGE);
+     const plain = tar(entries);
+diff --git a/test/intake-inspection.test.mjs b/test/intake-inspection.test.mjs
+index 58892ac2f814a6b7384f9a1897da5f7df282afe6..1fd97364c025ebb4ac21f2bb5d25c384ae3b74f7 100644
+--- a/test/intake-inspection.test.mjs
++++ b/test/intake-inspection.test.mjs
+@@ -697,3 +697,11 @@ describe("real scanners on the shared hash pass", () => {
+     assert.ok(large - small < 32 * 1024 * 1024, `heap grew ${(large - small) / 1048576} MiB`);
+   });
+ });
++
++test("unrecordable policy is refused before opening input or hashing", async () => {
++  let opened = false;
++  const limits = { ...L, maxEntries: 100000, maxMetadataBytes: 512n * 1024n * 1024n };
++  const events = await run(deps([], { withInput() { opened = true; throw Error("opened input"); } }), { limits });
++  assert.equal(opened, false);
++  assert.equal(end(events).reason, "intake/result-too-large");
++});
+diff --git a/test/intake-large.test.mjs b/test/intake-large.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d413cf91c8f970d44215d25429c5fc0d36cc8afe
+--- /dev/null
++++ b/test/intake-large.test.mjs
+@@ -0,0 +1,236 @@
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import Ajv2020 from "ajv/dist/2020.js";
++import { spawnSync } from "node:child_process";
++import { createHash } from "node:crypto";
++import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { fileURLToPath } from "node:url";
++import test from "node:test";
++import { createIntakeService, DEFAULT_INTAKE_LIMITS } from "../dist/intake/index.js";
++import {
++  createArchiveService, createAuthorizer, createMemoryStore, discover, readArchive, writeArchiveDir,
++} from "../dist/persistence/index.js";
++import { canonicalDigest } from "../dist/persistence/jcs.js";
++import { projectIntake } from "../dist/intake/projection.js";
++import { createIntakePublication } from "../dist/intake/publication.js";
++import { canonicalIntakeRequest, intakeRequestDigest } from "../dist/intake/identity.js";
++import { claimIntake } from "../dist/persistence/intake-state.js";
++import { verifyOperationReceipt } from "../dist/persistence/operations.js";
++import { validateRecordSet } from "../dist/contracts/canonical/index.js";
++
++const actor = { id: "large" };
++const grant = { id: "scan", actorId: actor.id, recordTypes: "*", actions: ["intake.run"] };
++const backup = { ...grant, id: "backup", actions: ["archive.export", "archive.import"] };
++const authorizer = createAuthorizer([grant, backup]);
++const service = store => createIntakeService({ store, authorizer, owner: "worker", scannerVersion: "large-1" });
++const archive = store => createArchiveService({ store, authorizer });
++const live = !process.env.TESSERA_OFFLINE_CHECK && Boolean(process.env.TESSERA_PG_URL);
++async function open(t) {
++  if (live) return (await (await import("./support/persistence/real-postgres.mjs")).sandbox(t)).store();
++  const store = createMemoryStore();
++  t.after(() => store.close());
++  return store;
++}
++
++async function directory(t) {
++  const root = await mkdtemp(join(await realpath(tmpdir()), "large-"));
++  t.after(() => rm(root, { force: true, recursive: true }));
++  return root;
++}
++
++const list = store => store.read(reader => discover(reader, { kind: "type", recordType: "intake-disposition" }));
++test(`10,000 process measurements through ${live ? "PostgreSQL" : "memory"} and archive`, async t => {
++  const store = await open(t);
++  const api = service(store);
++  const root = await directory(t);
++  const path = join(root, "input");
++  await mkdir(path);
++  const expected = new Map();
++  assert.equal(DEFAULT_INTAKE_LIMITS.maxEntries, 10000);
++  for (let start = 0; start < 10000; start += 50) {
++    await Promise.all(Array.from({ length: 50 }, async (_, j) => {
++      const i = start + j;
++      const name = `block-${String(i).padStart(5, "0")}.raw`;
++      const bytes = Buffer.alloc(4097, 65);
++      bytes.writeUInt32BE(i, 100);
++      expected.set(name, createHash("sha256").update(bytes).digest("hex"));
++      await writeFile(join(path, name), bytes);
++    }));
++  }
++  const request = { operationRef: "ten-thousand", kind: "directory", path };
++  const result = await api.start(actor, grant, request);
++  assert.equal(result.status, "succeeded", JSON.stringify(result.error ?? result.code));
++  assert.equal(result.profile, "process");
++  await rm(path, { recursive: true });
++  const replay = await api.start(actor, grant, request);
++  assert.equal(replay.replayed, true);
++  assert.deepEqual(replay.receipt, result.receipt);
++  assert.equal((await api.start(actor, grant, { ...request, path: root })).status, "conflict");
++
++  function check(items) {
++    assert.equal(items.length, 1);
++    const [{ record, manifestParts }] = items;
++    assert.equal(record.status.intakeDisposition, "accepted-for-review");
++    assert.equal(record.schemaVersion, "2");
++    assert.ok(manifestParts.length > 3);
++    assert.deepEqual(record.partRevisionIds, manifestParts.map(p => p.revisionId));
++    assert.equal(record.partsDigest, canonicalDigest(manifestParts.map(p => canonicalDigest(p.record))));
++    const remaining = new Map(expected);
++    let ordinal = 0;
++    for (const part of manifestParts) {
++      assert.ok(part.sequence < items[0].sequence);
++      assert.ok(Buffer.byteLength(JSON.stringify(part.record)) <= 262144);
++      for (const c of part.record.components) {
++        const name = c.reference.description.slice(5);
++        assert.equal(c.entryKey, `file-${++ordinal}`);
++        assert.equal(c.relationship, "byteLength=4097");
++        assert.equal(c.fingerprints[0].digest, remaining.get(name));
++        assert.ok(remaining.delete(name));
++      }
++    }
++    assert.equal(remaining.size, 0);
++  }
++  const { items } = await list(store);
++  check(items);
++  const exported = await archive(store).exportArchive(actor, backup);
++  assert.equal(exported.status, "succeeded", JSON.stringify(exported.error));
++  const { revisions, operations } = readArchive(exported.archive);
++  assert.equal(operations.length, items[0].manifestParts.length + 1);
++  assert.equal(canonicalDigest(revisions.filter(r => r.recordType === "package-manifest")), canonicalDigest(items[0].manifestParts));
++  const dir = join(root, "archive");
++  await mkdir(dir);
++  await writeArchiveDir(dir, exported.archive);
++  const cli = fileURLToPath(new URL("../dist/cli/inspect.js", import.meta.url));
++  const output = spawnSync(process.execPath, [cli, "--archive", dir, "--type", "intake-disposition", "--json"],
++    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: {} });
++  assert.equal(output.status, 0, output.stderr);
++  check(JSON.parse(output.stdout).items);
++  const restored = await open(t);
++  const imported = await archive(restored).importArchive(actor, backup, exported.archive);
++  assert.equal(imported.status, "succeeded", JSON.stringify(imported.error));
++  check((await list(restored)).items);
++});
++
++test("part and disposition failures roll back every prefix, lost COMMIT replays the whole listing", async t => {
++  const store = await open(t);
++  const at = "2028-01-01T00:00:00.000Z";
++  const operationRef = "multi";
++  const identity = { actorId: actor.id, capabilityId: grant.id };
++  const descriptor = { path: "package", scannerVersion: "multi-1", policyDigest: canonicalDigest("policy") };
++  const requestDigest = intakeRequestDigest(canonicalIntakeRequest("intake.run", identity, descriptor));
++  const owner = "worker";
++  const lease = await store.transact(async tx => {
++    await claimIntake(tx, { operationRef, requestDigest, at });
++    return claimIntake.lease.acquire(tx, { operationRef, requestDigest, owner, at });
++  });
++  const files = Array.from({ length: 32 }, (_, i) => ({
++    path: String(i) + "\u0001".repeat(4090), size: 1, sha256: canonicalDigest(i), incomplete: false, findings: [],
++  }));
++  const projection = projectIntake({ ...descriptor, operationRef, timestamp: at, files, outcome: "observed" });
++  const [source, first, disposition] = projection.publicRecords;
++  const parts = [first, ...projection.continuations];
++  assert.equal(parts.length, 4);
++  const schema = JSON.parse(readFileSync(new URL("../schemas/intake-disposition-record.v2.schema.json", import.meta.url)));
++  const validate = new Ajv2020().compile(schema);
++  assert.ok(validate(disposition));
++  assert.equal(validate({ ...disposition, partRevisionIds: [] }), false);
++  assert.equal(validate({ ...disposition, partsDigest: "invalid" }), false);
++  const request = { ...descriptor, operationRef, owner, fence: lease.lease.fence, projection };
++  const publish = (target, clock = () => at, req = request) =>
++    createIntakePublication({ store: target, authorizer, clock }).publish(actor, grant, req);
++
++  // The publication clock is consulted on entry, at the fence and
++  // immediately before each create. Check actual staged ledger counts.
++  for (let completed = 1; completed <= parts.length; completed++) {
++    let calls = 0;
++    let staged;
++    const fault = { ...store, transact: fn => store.transact(async tx => {
++      try { return await fn(tx); }
++      catch (error) { staged = await tx.counts(); throw error; }
++    }) };
++    const failed = await publish(fault, () => {
++      if (++calls === completed + 3) throw Error("interrupted");
++      return at;
++    });
++    assert.notEqual(failed.status, "succeeded");
++    assert.equal(staged?.operations, completed, JSON.stringify(failed));
++    assert.equal((await list(store)).items.length, 0);
++    assert.equal((await store.read(r => r.counts())).revisions, 0);
++  }
++  assert.equal((await publish(store, undefined, { ...request, path: "changed" })).status, "conflict");
++  for (const change of [
++    d => d.partRevisionIds.splice(1, 1),
++    d => d.partRevisionIds.reverse(),
++    d => { d.partRevisionIds[2] = d.partRevisionIds[1]; },
++    d => { d.partRevisionIds[1] = source.revisionId; },
++    d => { d.partsDigest = canonicalDigest("tampered"); },
++  ]) {
++    const bad = structuredClone(disposition);
++    change(bad);
++    assert.equal(validateRecordSet([source, ...parts, bad]).valid, false);
++    const invalid = { ...projection, publicRecords: [source, first, bad] };
++    assert.notEqual((await publish(store, undefined, { ...request, projection: invalid })).status, "succeeded");
++    assert.equal((await store.read(r => r.counts())).revisions, 0);
++  }
++  const beforeCommit = { ...store, transact: fn => store.transact(async tx => {
++    await fn(tx);
++    throw Error("rollback after settlement");
++  }) };
++  assert.notEqual((await publish(beforeCommit)).status, "succeeded");
++  assert.equal((await store.read(r => r.counts())).revisions, 0);
++  const lost = { ...store, async transact(fn) { await store.transact(fn); throw Error("lost commit reply"); } };
++  const recovered = await publish(lost);
++  assert.equal(recovered.status, "succeeded", JSON.stringify(recovered.error));
++  assert.equal(recovered.replayed, true);
++  assert.deepEqual((await publish(store)).receipt, recovered.receipt);
++  assert.equal((await store.read(r => r.counts())).operations, parts.length + 1);
++  assert.equal((await list(store)).items[0].manifestParts.length, parts.length);
++
++  await store.read(async reader => {
++    const entry = await reader.operation(operationRef);
++    for (const missing of parts) {
++      const truncated = { ...reader, revision: id => id === missing.revisionId ? null : reader.revision(id) };
++      await assert.rejects(verifyOperationReceipt(truncated, entry));
++      await assert.rejects(discover(truncated, { kind: "head", id: disposition.intakeId }));
++    }
++    const altered = { ...reader, async revision(id) {
++      const row = await reader.revision(id);
++      row.record.components[0].relationship = "byteLength=2";
++      row.sha256 = canonicalDigest(row.record);
++      return row;
++    } };
++    await assert.rejects(verifyOperationReceipt(altered, entry));
++    await assert.rejects(discover(altered, { kind: "head", id: disposition.intakeId }));
++  });
++});
++
++test("100,000-entry policy is accepted, an unreportable combination never launches", async t => {
++  const limits = { ...DEFAULT_INTAKE_LIMITS, maxEntries: 100000 };
++  const store = createMemoryStore();
++  t.after(() => store.close());
++  let launches = 0;
++  const options = { store, limits, authorizer, owner: "worker", scannerVersion: "policy-1",
++    runner: { async run() { launches++; throw Error("unexpected launch"); } } };
++  assert.doesNotThrow(() => createIntakeService(options));
++  const oversized = createIntakeService({ ...options, limits: { ...limits, maxMetadataBytes: 512n * 1024n ** 2n } });
++  const result = await oversized.start(actor, grant, { operationRef: "early", kind: "directory", path: await directory(t) });
++  assert.equal(launches, 0);
++  assert.equal(result.error.code, "limit-exceeded");
++  assert.match(result.error.message, /intake\/result-too-large/);
++});
++
++test("data-dependent Finding overflow retains every completed measurement in a rejection", async t => {
++  const store = createMemoryStore();
++  t.after(() => store.close());
++  const path = await directory(t);
++  const bytes = Buffer.from("cmath\nsqrt\n.");
++  for (let i = 0; i < 130; i++) await writeFile(join(path, i + ".pkl"), bytes);
++  const result = await service(store).start(actor, grant, { operationRef: "facts", kind: "directory", path });
++  assert.equal(result.status, "succeeded");
++  const rows = await store.read(r => r.listRevisions(0, 4));
++  assert.equal(rows[1].record.components.length, 130);
++  assert.equal(rows[2].record.status.intakeDisposition, "rejected-at-intake");
++  assert.match(rows[3].record.finding.result.conclusion, /Scanner findings omitted/);
++});
+diff --git a/test/intake-limits.test.mjs b/test/intake-limits.test.mjs
+index e6b408b9eb804aa67c283d046e71ac00c6eb4934..db286394374d89a2027e378d86ae05f9e07488b3 100644
+--- a/test/intake-limits.test.mjs
++++ b/test/intake-limits.test.mjs
+@@ -102,7 +102,7 @@ test("malformed overrides fail with serializable policy errors", () => {
+ 
+ for (const [key, min, max] of [
+   ["maxConcurrency", 1, 16], ["maxReadChunkBytes", 1, 16 * Number(MiB)],
+-  ["maxEntries", 1, 10_000], ["maxSmallFiles", 0, 10_000],
++  ["maxEntries", 1, 100_000], ["maxSmallFiles", 0, 10_000],
+   ["maxPathBytes", 1, 4096], ["maxCompressionRatio", 1, Number.MAX_SAFE_INTEGER],
+ ]) {
+   test(`${key} override boundaries`, () => {
+diff --git a/test/intake-private.test.mjs b/test/intake-private.test.mjs
+index 94bdfddc193eb7bef0f65ab8c52d8b947a4d0407..74af491e8efe83bac4df93d6bbe6cb46262e6867 100644
+--- a/test/intake-private.test.mjs
++++ b/test/intake-private.test.mjs
+@@ -62,7 +62,7 @@ test("intake state: the module offers no way to read or list seals and nothing i
+   assert.deepEqual(MIGRATIONS.map((m) => m.name), ["records-ledger-history", "discovery", "target-ordered-inbound"]);
+   assert.ok(Object.isFrozen(INTAKE_STATE_LIMITS));
+   assert.deepEqual(INTAKE_STATE_LIMITS, {
+-    maxFilesPerClaim: 10_000, maxPathBytes: 4096, maxCheckpointResultBytes: 65_536, maxSealedPayloadBytes: 1_048_576,
++    maxFilesPerClaim: 100_000, maxPathBytes: 4096, maxCheckpointResultBytes: 65_536, maxSealedPayloadBytes: 1_048_576,
+     maxConsume: 1000, defaultConsume: 100,
+   });
+ });
+diff --git a/test/intake-projection.test.mjs b/test/intake-projection.test.mjs
+index 8483926a331f345a1bdbf11b934a2659b27ef125..677d883b7d6feaba57451b067c307f700cdf0281 100644
+--- a/test/intake-projection.test.mjs
++++ b/test/intake-projection.test.mjs
+@@ -177,13 +177,13 @@ test("count cap includes three base records and rejects before reading excess fa
+   rejection(projectIntake({ ...input, files: new Array(1_000_000) }));
+ });
+ 
+-test("manifest growth stops at the record cap even without findings", () => {
++test("manifest growth creates bounded continuations even without findings", () => {
+   const data = { ...input, files: Array.from({ length: 100 }, (_, i) => ({ ...file, path: i + "a".repeat(3000) })) };
+-  rejection(projectIntake(data));
++  assert.equal(projectIntake(data).continuations.length, 1);
+   data.files.length = 10;
+   const bytes = size(projectIntake(data).publicRecords[1]);
+   assert.equal(projectIntake(data, { maxRecordBytes: bytes }).overflow, false);
+-  rejection(projectIntake(data, { maxRecordBytes: bytes - 1 }));
++  assert.equal(projectIntake(data, { maxRecordBytes: bytes - 1 }).continuations.length, 1);
+   assert.throws(() => projectIntake(data, { maxRecordsPerOperation: 2 }), RangeError);
+ });
+ 
+@@ -193,3 +193,21 @@ test("bad metadata, path collisions and invalid measurements fail closed", () =>
+     { files: [{ ...file, sha256: "wrong" }] }, { files: [{ ...file, path: "é" }, { ...file, path: "e\u0301" }] }])
+     assert.throws(() => projectIntake({ ...input, ...invalid }));
+ });
++
++test("10,000 maximum paths with six-byte JSON escapes fit ordered pins", () => {
++  const files = Array.from({ length: 10000 }, (_, i) => ({
++    ...file, path: "\u0001".repeat(4092) + String(i).padStart(4, "0"),
++  }));
++  const { publicRecords: [, first, disposition], continuations, overflow } = projectIntake({ ...input, files });
++  assert.equal(overflow, false);
++  assert.equal(disposition.schemaVersion, "2");
++  const parts = [first, ...continuations];
++  assert.deepEqual(disposition.partRevisionIds, parts.map(p => p.revisionId));
++  assert.ok(size(disposition) <= DEFAULT_LIMITS.maxRecordBytes);
++  let i = 0;
++  for (const part of parts) {
++    assert.ok(Buffer.byteLength(JSON.stringify(part)) <= DEFAULT_LIMITS.maxRecordBytes);
++    for (const c of part.components) assert.equal(c.reference.description, "File " + files[i++].path);
++  }
++  assert.equal(i, 10000);
++});
+diff --git a/test/intake-session.test.mjs b/test/intake-session.test.mjs
+index e5cb086b70c791d3d27df4c2f75576d9e81feb50..8de5ba498d2ed5f3a2288ef28e19b5995e3e7ce9 100644
+--- a/test/intake-session.test.mjs
++++ b/test/intake-session.test.mjs
+@@ -262,7 +262,7 @@ test("a rejected disposition is returned with its reason; an outer cancellation
+ 
+ test("request bounds may only tighten the defaults", async () => {
+   const s = store(), c = clock(), timers = manualTimers();
+-  for (const bad of [{ leaseTtlMs: 600_000 }, { maxEvents: 0 }, { maxFiles: 10_001 }, { progressIntervalMs: -1 }]) {
++  for (const bad of [{ leaseTtlMs: 600_000 }, { maxEvents: 0 }, { maxFiles: 100_001 }, { progressIntervalMs: -1 }]) {
+     await assert.rejects(session.runIntakeSession({ transact: s.transact, runner: runner([]), now: c.now, timers }, { ...REQ, ...bad }), RangeError);
+   }
+ });
+-- 
+2.43.0
+
